@@ -1,0 +1,40 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+.clang_complete
+.gcc-flags.json
+.travis.yml
+
+# IDEs & AI Assistants
+.vscode/
+.idea/
+.antigravity/
+.gemini/
+*.code-workspace
+
+# ESP32 / Compiled binaries & build artifacts
+*.bin
+*.elf
+*.map
+*.hex
+*.o
+*.d
+*.a
+*.so
+*.exe
+*.out
+sdkconfig
+sdkconfig.old
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
