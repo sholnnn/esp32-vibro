@@ -1,11 +1,11 @@
 #include <Arduino.h>
-#include <ArduinoJson.h>
+#include <ESPAsyncWebServer.h>
 #include <SPI.h>
-#include <WebServer.h>
 #include <WiFi.h>
 #include <arduinoFFT.h>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include "web_ui.h"
@@ -150,7 +150,7 @@ WebSnapshot gHttpSnapshot = {};
 char gJsonBuffer[8192];
 
 ArduinoFFT<float> gFft(gFftReal, gFftImag, kFftSize, kSampleRateHz);
-WebServer gServer(80);
+AsyncWebServer gServer(80);
 
 QueueHandle_t gFreeBufferQueue = nullptr;
 QueueHandle_t gReadyFrameQueue = nullptr;
@@ -591,24 +591,28 @@ void fftAnalysisTask(void* /*param*/) {
   }
 }
 
-float round4(float val) {
-  return roundf(val * 10000.0f) / 10000.0f;
+void appendSpecValue(char* buf, size_t cap, size_t& pos, float val) {
+  if (pos >= cap) {
+    return;
+  }
+  const long scaled = lroundf(val * 10000.0f);
+  int n = 0;
+  if (scaled <= 0) {
+    n = snprintf(buf + pos, cap - pos, "0");
+  } else {
+    n = snprintf(buf + pos, cap - pos, "%ld.%04ld", scaled / 10000L, scaled % 10000L);
+  }
+  if (n > 0) {
+    const size_t adv = static_cast<size_t>(n);
+    pos = (pos + adv < cap) ? (pos + adv) : (cap - 1);
+  }
 }
 
-void handleRoot() {
-  WiFiClient client = gServer.client();
-  if (client) {
-    client.setNoDelay(true);
-  }
-  gServer.send_P(200, "text/html; charset=utf-8", kWebUiHtml);
+void handleRoot(AsyncWebServerRequest* request) {
+  request->send(200, "text/html; charset=utf-8", kWebUiHtml);
 }
 
-void handleApiData() {
-  WiFiClient client = gServer.client();
-  if (client) {
-    client.setNoDelay(true);
-  }
-
+void handleApiData(AsyncWebServerRequest* request) {
   bool hasData = false;
   if (xSemaphoreTake(gSnapshotMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
     const WebSnapshot& src = gSnapshots[gPublishedIdx];
@@ -620,41 +624,60 @@ void handleApiData() {
   }
 
   if (!hasData) {
-    gServer.send(503, "application/json", "{\"error\":\"warming_up\"}");
+    request->send(503, "application/json", "{\"error\":\"warming_up\"}");
     return;
   }
 
-  JsonDocument doc;
-  doc["frame"] = gHttpSnapshot.frameId;
-  doc["ovr"] = gHttpSnapshot.overrunCount;
+  size_t pos = 0;
+  const size_t cap = sizeof(gJsonBuffer);
+  int n = snprintf(
+      gJsonBuffer,
+      cap,
+      "{\"frame\":%lu,\"ovr\":%lu,\"selectedAxis\":\"%c\",\"activeAxis\":\"%c\","
+      "\"avg\":%u,\"maxFreq\":%u,\"rmsAccG\":%.4f,\"rmsAccMs2\":%.4f,"
+      "\"rmsVel\":%.4f,\"rms3dG\":%.4f,\"rmsX\":%.4f,\"rmsY\":%.4f,\"rmsZ\":%.4f,"
+      "\"domFreq\":%.4f,\"domAmpG\":%.4f,\"domAmpVel\":%.4f,\"peaks\":[",
+      static_cast<unsigned long>(gHttpSnapshot.frameId),
+      static_cast<unsigned long>(gHttpSnapshot.overrunCount),
+      gHttpSnapshot.selectedAxis,
+      gHttpSnapshot.activeAxis,
+      static_cast<unsigned int>(gHttpSnapshot.avgCount),
+      static_cast<unsigned int>(gHttpSnapshot.maxFreqHz),
+      gHttpSnapshot.rmsAccG,
+      gHttpSnapshot.rmsAccMs2,
+      gHttpSnapshot.rmsVelMmS,
+      gHttpSnapshot.rms3dG,
+      gHttpSnapshot.rmsX,
+      gHttpSnapshot.rmsY,
+      gHttpSnapshot.rmsZ,
+      gHttpSnapshot.domFreqHz,
+      gHttpSnapshot.domAmpG,
+      gHttpSnapshot.domAmpVelMmS);
+  if (n > 0) {
+    pos = (static_cast<size_t>(n) < cap) ? static_cast<size_t>(n) : (cap - 1);
+  }
 
-  char selStr[2] = {gHttpSnapshot.selectedAxis, '\0'};
-  char actStr[2] = {gHttpSnapshot.activeAxis, '\0'};
-  doc["selectedAxis"] = selStr;
-  doc["activeAxis"] = actStr;
-  doc["avg"] = gHttpSnapshot.avgCount;
-  doc["maxFreq"] = gHttpSnapshot.maxFreqHz;
-
-  doc["rmsAccG"] = round4(gHttpSnapshot.rmsAccG);
-  doc["rmsAccMs2"] = round4(gHttpSnapshot.rmsAccMs2);
-  doc["rmsVel"] = round4(gHttpSnapshot.rmsVelMmS);
-  doc["rms3dG"] = round4(gHttpSnapshot.rms3dG);
-  doc["rmsX"] = round4(gHttpSnapshot.rmsX);
-  doc["rmsY"] = round4(gHttpSnapshot.rmsY);
-  doc["rmsZ"] = round4(gHttpSnapshot.rmsZ);
-  doc["domFreq"] = round4(gHttpSnapshot.domFreqHz);
-  doc["domAmpG"] = round4(gHttpSnapshot.domAmpG);
-  doc["domAmpVel"] = round4(gHttpSnapshot.domAmpVelMmS);
-
-  JsonArray peaks = doc["peaks"].to<JsonArray>();
-  for (size_t i = 0; i < gHttpSnapshot.peakCount; ++i) {
-    JsonObject p = peaks.add<JsonObject>();
+  for (size_t i = 0; i < gHttpSnapshot.peakCount && pos < cap - 1; ++i) {
     const float freq = gHttpSnapshot.topPeaks[i].frequencyHz;
     const float ampG = gHttpSnapshot.topPeaks[i].amplitudeG;
     const float vel = (freq >= kPeakMinFreqHz) ? ((ampG * kGravityMs2 * 1000.0f) / (kTwoPi * freq)) : 0.0f;
-    p["f"] = round4(freq);
-    p["g"] = round4(ampG);
-    p["v"] = round4(vel);
+    n = snprintf(gJsonBuffer + pos,
+                 cap - pos,
+                 "%s{\"f\":%.4f,\"g\":%.4f,\"v\":%.4f}",
+                 (i > 0) ? "," : "",
+                 freq,
+                 ampG,
+                 vel);
+    if (n > 0) {
+      const size_t adv = static_cast<size_t>(n);
+      pos = (pos + adv < cap) ? (pos + adv) : (cap - 1);
+    }
+  }
+
+  n = snprintf(gJsonBuffer + pos, cap - pos, "],\"spec\":[");
+  if (n > 0) {
+    const size_t adv = static_cast<size_t>(n);
+    pos = (pos + adv < cap) ? (pos + adv) : (cap - 1);
   }
 
   // Send only bins within the selected range (400 Hz -> 129 bins, 800 Hz -> 257, 1600 Hz -> 512)
@@ -664,55 +687,65 @@ void handleApiData() {
     binCount = kFftSize / 2U;
   }
 
-  JsonArray spec = doc["spec"].to<JsonArray>();
-  for (uint16_t k = 0; k < binCount; ++k) {
-    spec.add(round4(gHttpSnapshot.spectrumG[k]));
+  for (uint16_t k = 0; k < binCount && pos < cap - 4; ++k) {
+    if (k > 0) {
+      gJsonBuffer[pos++] = ',';
+    }
+    appendSpecValue(gJsonBuffer, cap, pos, gHttpSnapshot.spectrumG[k]);
   }
 
-  const size_t written = serializeJson(doc, gJsonBuffer, sizeof(gJsonBuffer) - 1);
-  gJsonBuffer[written] = '\0';
-  gServer.send(200, "application/json", gJsonBuffer);
+  n = snprintf(gJsonBuffer + pos, cap - pos, "]}");
+  if (n > 0) {
+    const size_t adv = static_cast<size_t>(n);
+    pos = (pos + adv < cap) ? (pos + adv) : (cap - 1);
+  }
+  gJsonBuffer[pos] = '\0';
+
+  AsyncWebServerResponse* response = request->beginResponse(200, "application/json", gJsonBuffer);
+  response->addHeader("Cache-Control", "no-store");
+  request->send(response);
 }
 
-void handleApiAxis() {
-  String axisArg = gServer.arg("axis");
+void handleApiAxis(AsyncWebServerRequest* request) {
+  String axisArg = request->hasParam("axis") ? request->getParam("axis")->value() : String();
   axisArg.trim();
   axisArg.toUpperCase();
   if (axisArg == "A" || axisArg == "X" || axisArg == "Y" || axisArg == "Z") {
     gSelectedAxis = axisArg.charAt(0);
-    gServer.send(200, "application/json", String("{\"ok\":true,\"axis\":\"") + axisArg + "\"}");
+    request->send(200, "application/json", String("{\"ok\":true,\"axis\":\"") + axisArg + "\"}");
   } else {
-    gServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_axis\"}");
+    request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_axis\"}");
   }
 }
 
-void handleApiAvg() {
-  const int n = gServer.arg("n").toInt();
+void handleApiAvg(AsyncWebServerRequest* request) {
+  const int n = request->hasParam("n") ? request->getParam("n")->value().toInt() : 0;
   if (n == 1 || n == 4 || n == 8) {
     gSpectrumAvgCount = static_cast<uint8_t>(n);
-    gServer.send(200, "application/json", String("{\"ok\":true,\"avg\":") + n + "}");
+    request->send(200, "application/json", String("{\"ok\":true,\"avg\":") + n + "}");
   } else {
-    gServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_avg\"}");
+    request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_avg\"}");
   }
 }
 
-void handleApiRange() {
-  const int maxFreq = gServer.arg("max").toInt();
+void handleApiRange(AsyncWebServerRequest* request) {
+  const int maxFreq = request->hasParam("max") ? request->getParam("max")->value().toInt() : 0;
   if (maxFreq == 400 || maxFreq == 800 || maxFreq == 1600) {
     gDisplayMaxFreq = static_cast<uint16_t>(maxFreq);
-    gServer.send(200, "application/json", String("{\"ok\":true,\"maxFreq\":") + maxFreq + "}");
+    request->send(200, "application/json", String("{\"ok\":true,\"maxFreq\":") + maxFreq + "}");
   } else {
-    gServer.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_range\"}");
+    request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_range\"}");
   }
 }
 
 void startWebInterface() {
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(kApIp, kApGateway, kApSubnet);
-  const bool apStarted = WiFi.softAP(kApSsid, kApPass);
+  const bool apStarted = WiFi.softAP(kApSsid, kApPass, 1, 0, 4);
   WiFi.setSleep(false);
 
   gServer.on("/", HTTP_GET, handleRoot);
+  gServer.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest* request) { request->send(204); });
   gServer.on("/api/data", HTTP_GET, handleApiData);
   gServer.on("/api/axis", HTTP_POST, handleApiAxis);
   gServer.on("/api/axis", HTTP_GET, handleApiAxis);
@@ -722,18 +755,11 @@ void startWebInterface() {
   gServer.on("/api/range", HTTP_GET, handleApiRange);
   gServer.begin();
 
-  Serial.printf("Wi-Fi AP %s (sleep=false): SSID=%s PASS=%s URL=http://%s/\n",
+  Serial.printf("Async Wi-Fi AP %s (sleep=false): SSID=%s PASS=%s URL=http://%s/\n",
                 apStarted ? "started" : "FAILED",
                 kApSsid,
                 kApPass,
                 WiFi.softAPIP().toString().c_str());
-}
-
-void webServerTask(void* /*param*/) {
-  for (;;) {
-    gServer.handleClient();
-    vTaskDelay(pdMS_TO_TICKS(2));
-  }
 }
 
 }  // namespace
@@ -773,8 +799,7 @@ void setup() {
   drainAdxlFifo();
   (void)readAdxlRegister(kRegIntSource);
 
-  // Core 0: Wi-Fi stack + WebServer; Core 1: SPI FIFO acquisition + Butterworth HPF + FFT
-  xTaskCreatePinnedToCore(webServerTask, "WebServer", 6144, nullptr, 1, nullptr, 0);
+  // Core 0: Wi-Fi stack + AsyncTCP; Core 1: SPI FIFO acquisition + Butterworth HPF + FFT
   xTaskCreatePinnedToCore(fftAnalysisTask, "FftAnalysis", 6144, nullptr, 2, nullptr, 1);
   xTaskCreatePinnedToCore(collectorTask, "AdxlCollector", 4096, nullptr, 4, nullptr, 1);
 }
