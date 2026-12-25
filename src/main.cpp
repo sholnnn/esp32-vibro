@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 
 #include "web_ui.h"
@@ -22,7 +23,7 @@ const IPAddress kApIp(192, 168, 4, 1);
 const IPAddress kApGateway(192, 168, 4, 1);
 const IPAddress kApSubnet(255, 255, 255, 0);
 
-// 4-wire SPI & ADXL345 pin configuration (no INT1 used; FIFO polled every 5 ms)
+// 4-wire SPI & ADXL345 pin configuration (no INT1 used; FIFO polled every 2 ms = 500 Hz)
 constexpr uint8_t kPinSpiSck = 18;
 constexpr uint8_t kPinSpiMiso = 19;
 constexpr uint8_t kPinSpiMosi = 23;
@@ -30,7 +31,7 @@ constexpr uint8_t kPinAdxlCs = 5;
 
 constexpr uint32_t kSpiClockHz = 1000000;
 constexpr uint32_t kSerialBaud = 115200;
-constexpr uint32_t kFifoPollPeriodMs = 5;
+constexpr uint32_t kFifoPollPeriodMs = 2;
 
 // ADXL345 registers & SPI flags
 constexpr uint8_t kRegDevid = 0x00;
@@ -49,6 +50,7 @@ constexpr uint8_t kExpectedDevid = 0xE5;
 
 // ADXL345 configuration values
 constexpr uint8_t kBwRate3200Hz = 0x0F;       // Normal power, 3200 Hz ODR (1600 Hz BW)
+constexpr uint8_t kBwRate800Hz = 0x0D;        // Normal power, 800 Hz ODR (400 Hz BW, lower noise)
 constexpr uint8_t kDataFormatFullRes4g = 0x09; // 4-wire SPI, FULL_RES=1, +/-4g (3.9 mg/LSB, 256 LSB/g)
 constexpr uint8_t kFifoStreamMode = 0x80;     // Stream mode (no watermark interrupt)
 constexpr uint8_t kIntOverrunBit = 0x01;
@@ -61,16 +63,21 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kSqrt2 = 1.41421356237309504880f;
 
 // Acquisition, filter & FFT configuration
-// 4096-pt FFT @ 3200 Hz (df = 0.78125 Hz) with 93.75% overlap (256-sample hop = 80 ms update, 12.5 fps)
+// 4096-pt FFT with 80 ms update cadence (12.5 fps):
+//   - 3200 Hz: hop=256 (93.75% overlap, 1.28 s window, df=0.78125 Hz)
+//   - 800 Hz (Hi-Sens in fftTab for 0-200/0-400 Hz): hop=64 (98.44% overlap, 5.12 s window, df=0.1953125 Hz)
 constexpr uint16_t kFftSize = 4096;
-constexpr uint16_t kHopSize = 256;
-constexpr uint8_t kHopsPerWindow = kFftSize / kHopSize; // 16
-constexpr uint16_t kHalfFftSize = kFftSize / 2;         // 2048
-constexpr float kSampleRateHz = 3200.0f;
-constexpr float kFreqBinWidthHz = kSampleRateHz / static_cast<float>(kFftSize); // 0.78125 Hz
+constexpr uint16_t kHalfFftSize = kFftSize / 2; // 2048
+constexpr uint16_t kSampleRateHighHz = 3200U;
+constexpr uint16_t kSampleRateLowHz = 800U;
+constexpr uint16_t kHopSize3200Hz = 256U;
+constexpr uint16_t kHopSize800Hz = 64U;
+constexpr uint16_t kMaxHopSize = kHopSize3200Hz;
+constexpr uint8_t kMaxHopsPerWindow = kFftSize / kHopSize800Hz; // 64
 constexpr float kHpfCutoffHz = 10.0f;
 constexpr float kVelBandMinHz = 10.0f;
-constexpr float kVelBandMaxHz = 1000.0f; // ISO 10816 velocity band: 10-1000 Hz
+constexpr float kVelBandMaxHighHz = 1000.0f; // ISO 10816 velocity band at 3200 Hz
+constexpr float kVelBandMaxLowHz = 400.0f;   // Nyquist limit at 800 Hz
 constexpr float kPeakMinFreqHz = 10.0f;
 // Equivalent noise bandwidth factor for 4-term Blackman-Harris window
 constexpr float kBlackmanHarrisEnbw = 2.00435f;
@@ -89,15 +96,15 @@ constexpr uint16_t kResMaxFreqMax = 400;
 // Fixed-point scaling for compact DRAM footprint without losing ADXL345 resolution
 constexpr float kSlidingScale = 2048.0f; // 0.488 mg/LSB, +/-16g range in int16_t
 constexpr float kSlidingInvScale = 1.0f / kSlidingScale;
-constexpr float kSpecScale = 8192.0f;    // 0.000122 g/LSB, max 7.999 g in uint16_t
+constexpr float kSpecScale = 12000.0f;   // 0.000083 g/LSB, max 5.46 g in uint16_t
 constexpr float kSpecInvScale = 1.0f / kSpecScale;
 
 const SPISettings kAdxlSpiSettings(kSpiClockHz, MSBFIRST, SPI_MODE3);
 
 struct TriAxialBuffer {
-  int16_t x[kHopSize];
-  int16_t y[kHopSize];
-  int16_t z[kHopSize];
+  int16_t x[kMaxHopSize];
+  int16_t y[kMaxHopSize];
+  int16_t z[kMaxHopSize];
 };
 
 struct SampleFrame {
@@ -105,6 +112,10 @@ struct SampleFrame {
   uint32_t frameId;
   uint32_t overrunCount;
   uint16_t maxAbsRaw;
+  uint16_t sampleRateHz;
+  float measuredSampleRateHz;
+  uint16_t hopSize;
+  bool rateReset;
 };
 
 struct FreqPeak {
@@ -146,7 +157,11 @@ struct WebSnapshot {
   char activeAxis;
   uint8_t avgCount;
   uint16_t maxFreqHz;
+  uint16_t sampleRateHz;
+  float measuredSampleRateHz;
+  uint16_t velMaxHz;
   uint16_t specCount;
+  float fftBinWidthHz;
   float specStepHz;
   float rmsAccG;
   float rmsAccMs2;
@@ -171,6 +186,10 @@ int16_t* gSlidingZ = nullptr;
 float* gFftReal = nullptr;
 float* gFftImag = nullptr;
 uint16_t* gSpecHistory = nullptr; // Flat [kMaxAvgFrames * kHalfFftSize]
+double gHopSumSqX[kMaxHopsPerWindow] = {};
+double gHopSumSqY[kMaxHopsPerWindow] = {};
+double gHopSumSqZ[kMaxHopsPerWindow] = {};
+uint16_t gHopMaxAbs[kMaxHopsPerWindow] = {};
 
 BiquadHpfCoeffs gHpfCoeffs = {};
 BiquadHpfState gHpfX = {};
@@ -197,15 +216,27 @@ volatile char gSelectedAxis = 'A';       // 'A'=Auto, 'X', 'Y', 'Z'
 volatile uint8_t gSpectrumAvgCount = 1;  // 1, 2, 4
 volatile uint16_t gDisplayMaxFreq = 1600; // 200, 400, 800, 1600
 volatile uint16_t gResMax1xFreq = 100;    // 25..400 Hz for 1x ring buffer extraction
+volatile bool gResonanceTabActive = false; // true keeps fast 3200 Hz mode unchanged
+volatile bool gWarmupActive = true;
+volatile uint16_t gWarmupFs = kSampleRateHighHz;
+volatile uint8_t gWarmupPct = 0;
+double gClockScale = 1.0; // Estimated ADXL345 real_ODR / nominal_ODR vs ESP32 quartz
+
+inline uint16_t getDesiredSampleRateHz() {
+  if (gResonanceTabActive) {
+    return kSampleRateHighHz;
+  }
+  return (gDisplayMaxFreq <= 400U) ? kSampleRateLowHz : kSampleRateHighHz;
+}
 
 inline uint16_t absRaw16(int16_t v) {
   const int32_t wide = static_cast<int32_t>(v);
   return static_cast<uint16_t>((wide < 0) ? -wide : wide);
 }
 
-void initButterworthHpf10Hz() {
+void initButterworthHpf10Hz(double sampleRateHz) {
   constexpr double kPi = 3.14159265358979323846;
-  const double omega = (2.0 * kPi * static_cast<double>(kHpfCutoffHz)) / static_cast<double>(kSampleRateHz);
+  const double omega = (2.0 * kPi * static_cast<double>(kHpfCutoffHz)) / sampleRateHz;
   const double cosW = cos(omega);
   const double sinW = sin(omega);
   // Q = 1 / sqrt(2) for maximally flat 2nd-order Butterworth response
@@ -219,9 +250,9 @@ void initButterworthHpf10Hz() {
   gHpfCoeffs.a2 = (1.0 - alpha) / a0;
 }
 
-double filterAxisHop(const int16_t* rawHop, int16_t* dstSlidingSlot, BiquadHpfState& state) {
+double filterAxisHop(const int16_t* rawHop, int16_t* dstSlidingSlot, uint16_t hopSize, BiquadHpfState& state) {
   double sumSqG = 0.0;
-  for (uint16_t i = 0; i < kHopSize; ++i) {
+  for (uint16_t i = 0; i < hopSize; ++i) {
     const double x0 = static_cast<double>(rawHop[i]) * static_cast<double>(kAdxlLsbToG);
     if (!state.initialized) {
       // Pre-load static DC offset so b0+b1+b2=0 yields zero startup transient
@@ -398,6 +429,18 @@ void collectorTask(void* /*param*/) {
     return;
   }
 
+  uint16_t activeSampleRateHz = kSampleRateHighHz;
+  uint16_t activeHopSize = kHopSize3200Hz;
+  bool pendingRateReset = false;
+
+  // Quartz-based ADXL345 ODR auto-calibration state
+  bool rateAnchorSet = false;
+  int64_t rateWindowStartUs = 0;
+  uint32_t rateWindowSamples = 0;
+  uint32_t rateWindowOverruns = 0;
+  double measuredFs = static_cast<double>(kSampleRateHighHz);
+  bool rateCalibrated = false;
+
   size_t sampleIdx = 0;
   uint32_t frameId = 0;
   uint32_t overrunCount = 0;
@@ -407,9 +450,42 @@ void collectorTask(void* /*param*/) {
   for (;;) {
     vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(kFifoPollPeriodMs));
 
+    const uint16_t desiredRate = getDesiredSampleRateHz();
+    if (desiredRate != activeSampleRateHz) {
+      const uint8_t bwRateReg = (desiredRate == kSampleRateLowHz) ? kBwRate800Hz : kBwRate3200Hz;
+      writeAdxlRegister(kRegPowerCtl, 0x00);
+      writeAdxlRegister(kRegBwRate, bwRateReg);
+      drainAdxlFifo();
+      writeAdxlRegister(kRegPowerCtl, kPowerCtlMeasure);
+      drainAdxlFifo();
+      (void)readAdxlRegister(kRegIntSource);
+
+      activeSampleRateHz = desiredRate;
+      activeHopSize = (desiredRate == kSampleRateLowHz) ? kHopSize800Hz : kHopSize3200Hz;
+      sampleIdx = 0;
+      overrunCount = 0;
+      maxAbsRaw = 0;
+      pendingRateReset = true;
+      rateAnchorSet = false;
+      rateWindowSamples = 0;
+      rateWindowOverruns = 0;
+      rateCalibrated = false;
+      measuredFs = static_cast<double>(desiredRate) * gClockScale;
+      gWarmupActive = true;
+      gWarmupFs = desiredRate;
+      gWarmupPct = 0;
+      Serial.printf("ADXL345 ODR -> %u Hz (BW_RATE=0x%02X, hop=%u = 80 ms, estFS=%.1f Hz)\n",
+                    static_cast<unsigned int>(desiredRate),
+                    static_cast<unsigned int>(bwRateReg),
+                    static_cast<unsigned int>(activeHopSize),
+                    measuredFs);
+      continue;
+    }
+
     const uint8_t intSource = readAdxlRegister(kRegIntSource);
     if ((intSource & kIntOverrunBit) != 0) {
       ++overrunCount;
+      ++rateWindowOverruns;
     }
 
     uint8_t entries = readAdxlRegister(kRegFifoStatus) & 0x3F;
@@ -419,6 +495,7 @@ void collectorTask(void* /*param*/) {
         int16_t rawY = 0;
         int16_t rawZ = 0;
         readAdxlFifoSampleXYZ(rawX, rawY, rawZ);
+        ++rateWindowSamples;
 
         const uint16_t ax = absRaw16(rawX);
         const uint16_t ay = absRaw16(rawY);
@@ -433,8 +510,16 @@ void collectorTask(void* /*param*/) {
         buf.z[sampleIdx] = rawZ;
         ++sampleIdx;
 
-        if (sampleIdx == kHopSize) {
-          SampleFrame frame{activeBufIdx, ++frameId, overrunCount, maxAbsRaw};
+        if (sampleIdx == activeHopSize) {
+          SampleFrame frame{activeBufIdx,
+                            ++frameId,
+                            overrunCount,
+                            maxAbsRaw,
+                            activeSampleRateHz,
+                            static_cast<float>(measuredFs),
+                            activeHopSize,
+                            pendingRateReset};
+          pendingRateReset = false;
           uint8_t nextBufIdx = activeBufIdx;
           if (xQueueReceive(gFreeBufferQueue, &nextBufIdx, 0) == pdTRUE) {
             xQueueSend(gReadyFrameQueue, &frame, 0);
@@ -447,19 +532,47 @@ void collectorTask(void* /*param*/) {
       }
       entries = readAdxlRegister(kRegFifoStatus) & 0x3F;
     }
+
+    // FIFO is now drained: update quartz-referenced real ODR measurement
+    const int64_t nowUs = esp_timer_get_time();
+    if (!rateAnchorSet) {
+      rateAnchorSet = true;
+      rateWindowStartUs = nowUs;
+      rateWindowSamples = 0;
+      rateWindowOverruns = 0;
+    } else if (rateWindowOverruns > 0) {
+      rateWindowStartUs = nowUs;
+      rateWindowSamples = 0;
+      rateWindowOverruns = 0;
+    } else {
+      const int64_t dtUs = nowUs - rateWindowStartUs;
+      if ((!rateCalibrated && dtUs >= 1000000LL) || (dtUs >= 2000000LL)) {
+        const double instFs = (static_cast<double>(rateWindowSamples) * 1000000.0) / static_cast<double>(dtUs);
+        const double nomFs = static_cast<double>(activeSampleRateHz);
+        if (instFs >= nomFs * 0.85 && instFs <= nomFs * 1.15) {
+          if (!rateCalibrated) {
+            measuredFs = instFs;
+            rateCalibrated = true;
+          } else {
+            measuredFs = 0.85 * measuredFs + 0.15 * instFs;
+          }
+          gClockScale = measuredFs / nomFs;
+        }
+        rateWindowStartUs = nowUs;
+        rateWindowSamples = 0;
+        rateWindowOverruns = 0;
+      }
+    }
   }
 }
 
 void fftAnalysisTask(void* /*param*/) {
   // Precompile 2048 symmetric Blackman-Harris window weights once (avoids 6144 cos() calls every 80 ms)
-  ArduinoFFT<float> fft(gFftReal, gFftImag, kFftSize, kSampleRateHz, true);
+  ArduinoFFT<float> fft(gFftReal, gFftImag, kFftSize, static_cast<float>(kSampleRateHighHz), true);
   SampleFrame frame{};
+  uint16_t curSampleRateHz = kSampleRateHighHz;
   uint8_t hopSlot = 0;
   uint8_t hopsFilled = 0;
-  double hopSumSqX[kHopsPerWindow] = {};
-  double hopSumSqY[kHopsPerWindow] = {};
-  double hopSumSqZ[kHopsPerWindow] = {};
-  uint16_t hopMaxAbs[kHopsPerWindow] = {};
 
   size_t historyHead = 0;
   size_t historyCount = 0;
@@ -470,36 +583,78 @@ void fftAnalysisTask(void* /*param*/) {
       continue;
     }
 
-    // 1. Apply continuous 10 Hz 2nd-order Butterworth HPF to incoming 256-sample hop (80 ms)
+    // Handle dynamic ODR switch (3200 <-> 800 Hz): recompute HPF and clear sliding history cleanly
+    if (frame.rateReset || frame.sampleRateHz != curSampleRateHz) {
+      curSampleRateHz = frame.sampleRateHz;
+      initButterworthHpf10Hz(static_cast<double>(curSampleRateHz));
+      gHpfX = {};
+      gHpfY = {};
+      gHpfZ = {};
+      hopSlot = 0;
+      hopsFilled = 0;
+      historyHead = 0;
+      historyCount = 0;
+      memset(gSlidingX, 0, kFftSize * sizeof(int16_t));
+      memset(gSlidingY, 0, kFftSize * sizeof(int16_t));
+      memset(gSlidingZ, 0, kFftSize * sizeof(int16_t));
+      memset(gHopSumSqX, 0, sizeof(gHopSumSqX));
+      memset(gHopSumSqY, 0, sizeof(gHopSumSqY));
+      memset(gHopSumSqZ, 0, sizeof(gHopSumSqZ));
+      memset(gHopMaxAbs, 0, sizeof(gHopMaxAbs));
+      gWarmupActive = true;
+      gWarmupFs = curSampleRateHz;
+      gWarmupPct = 0;
+      if (xSemaphoreTake(gSnapshotMutex, portMAX_DELAY) == pdTRUE) {
+        gWebSnapshot.valid = false;
+        gResRingHead = 0;
+        gResRingCount = 0;
+        xSemaphoreGive(gSnapshotMutex);
+      }
+    }
+
+    const uint16_t curHopSize = frame.hopSize;
+    const uint8_t curHopsPerWindow = static_cast<uint8_t>(kFftSize / curHopSize);
+    const float curMeasuredFs = (frame.measuredSampleRateHz > 100.0f)
+                                    ? frame.measuredSampleRateHz
+                                    : static_cast<float>(curSampleRateHz);
+    const float curBinWidthHz = curMeasuredFs / static_cast<float>(kFftSize);
+    const float velBandMaxHz = (curSampleRateHz == kSampleRateLowHz) ? kVelBandMaxLowHz : kVelBandMaxHighHz;
+
+    // 1. Apply continuous 10 Hz 2nd-order Butterworth HPF to incoming hop (80 ms at both rates)
     const TriAxialBuffer& buf = gSampleBuffers[frame.bufferIndex];
-    const size_t slotOffset = static_cast<size_t>(hopSlot) * kHopSize;
-    hopSumSqX[hopSlot] = filterAxisHop(buf.x, gSlidingX + slotOffset, gHpfX);
-    hopSumSqY[hopSlot] = filterAxisHop(buf.y, gSlidingY + slotOffset, gHpfY);
-    hopSumSqZ[hopSlot] = filterAxisHop(buf.z, gSlidingZ + slotOffset, gHpfZ);
-    hopMaxAbs[hopSlot] = frame.maxAbsRaw;
+    const size_t slotOffset = static_cast<size_t>(hopSlot) * curHopSize;
+    gHopSumSqX[hopSlot] = filterAxisHop(buf.x, gSlidingX + slotOffset, curHopSize, gHpfX);
+    gHopSumSqY[hopSlot] = filterAxisHop(buf.y, gSlidingY + slotOffset, curHopSize, gHpfY);
+    gHopSumSqZ[hopSlot] = filterAxisHop(buf.z, gSlidingZ + slotOffset, curHopSize, gHpfZ);
+    gHopMaxAbs[hopSlot] = frame.maxAbsRaw;
 
     // Release raw sample buffer back to collector immediately
     xQueueSend(gFreeBufferQueue, &frame.bufferIndex, portMAX_DELAY);
 
-    hopSlot = static_cast<uint8_t>((hopSlot + 1U) % kHopsPerWindow);
-    if (hopsFilled < kHopsPerWindow) {
+    hopSlot = static_cast<uint8_t>((hopSlot + 1U) % curHopsPerWindow);
+    if (hopsFilled < curHopsPerWindow) {
       ++hopsFilled;
     }
-    if (hopsFilled < kHopsPerWindow) {
+    if (hopsFilled < curHopsPerWindow) {
+      gWarmupActive = true;
+      gWarmupFs = curSampleRateHz;
+      gWarmupPct = static_cast<uint8_t>((static_cast<uint16_t>(hopsFilled) * 100U) / curHopsPerWindow);
       continue;
     }
+    gWarmupActive = false;
+    gWarmupPct = 100U;
 
     // 2. Compute 4096-sample RMS per axis and peak raw amplitude for CLIP detection
     double sumSqX = 0.0;
     double sumSqY = 0.0;
     double sumSqZ = 0.0;
     uint16_t windowMaxAbsRaw = 0;
-    for (uint8_t h = 0; h < kHopsPerWindow; ++h) {
-      sumSqX += hopSumSqX[h];
-      sumSqY += hopSumSqY[h];
-      sumSqZ += hopSumSqZ[h];
-      if (hopMaxAbs[h] > windowMaxAbsRaw) {
-        windowMaxAbsRaw = hopMaxAbs[h];
+    for (uint8_t h = 0; h < curHopsPerWindow; ++h) {
+      sumSqX += gHopSumSqX[h];
+      sumSqY += gHopSumSqY[h];
+      sumSqZ += gHopSumSqZ[h];
+      if (gHopMaxAbs[h] > windowMaxAbsRaw) {
+        windowMaxAbsRaw = gHopMaxAbs[h];
       }
     }
 
@@ -547,7 +702,7 @@ void fftAnalysisTask(void* /*param*/) {
     }
 
     // 4. Copy 4096 chronological samples from ring buffer into hardware-float FFT arrays
-    const size_t startIdx = static_cast<size_t>(hopSlot) * kHopSize;
+    const size_t startIdx = static_cast<size_t>(hopSlot) * curHopSize;
     float meanSum = 0.0f;
     for (uint16_t i = 0; i < kFftSize; ++i) {
       const size_t idx = (startIdx + i) & (kFftSize - 1U);
@@ -603,11 +758,11 @@ void fftAnalysisTask(void* /*param*/) {
       avgSpec[k] = static_cast<float>(sum) * invFrames * kSpecInvScale;
     }
 
-    // 7. Compute ISO 10816 RMS velocity strictly in 10-1000 Hz band
+    // 7. Compute ISO 10816 RMS velocity strictly in [10 .. velBandMaxHz]
     float sumVelRmsSq = 0.0f;
     for (uint16_t k = 1; k < kHalfFftSize; ++k) {
-      const float freqHz = static_cast<float>(k) * kFreqBinWidthHz;
-      if (freqHz >= kVelBandMinHz && freqHz <= kVelBandMaxHz) {
+      const float freqHz = static_cast<float>(k) * curBinWidthHz;
+      if (freqHz >= kVelBandMinHz && freqHz <= velBandMaxHz) {
         const float ampMs2 = avgSpec[k] * kGravityMs2;
         const float velPeakMmS = (ampMs2 * 1000.0f) / (kTwoPi * freqHz);
         const float velRmsMmS = velPeakMmS / kSqrt2;
@@ -619,7 +774,7 @@ void fftAnalysisTask(void* /*param*/) {
     const float rmsAccG = activeRmsG;
     const float rmsAccMs2 = rmsAccG * kGravityMs2;
 
-    // 8. Find top-5 dominant local spectral peaks in [10 Hz .. displayMaxFreq] at full 0.78125 Hz resolution
+    // 8. Find top-5 dominant local spectral peaks in [10 Hz .. displayMaxFreq] at full FFT resolution
     const uint16_t displayMaxFreq = gDisplayMaxFreq;
     FreqPeak topPeaks[kTopFreqCount] = {};
     size_t peakCount = 0;
@@ -638,7 +793,7 @@ void fftAnalysisTask(void* /*param*/) {
             delta = -0.5f;
           }
         }
-        const float peakFreq = (static_cast<float>(k) + delta) * kFreqBinWidthHz;
+        const float peakFreq = (static_cast<float>(k) + delta) * curBinWidthHz;
         if (peakFreq >= kPeakMinFreqHz && peakFreq <= static_cast<float>(displayMaxFreq)) {
           insertTopPeak(topPeaks, peakCount, FreqPeak{peakFreq, center});
         }
@@ -651,16 +806,16 @@ void fftAnalysisTask(void* /*param*/) {
                                    ? ((domAmpG * kGravityMs2 * 1000.0f) / (kTwoPi * domFreqHz))
                                    : 0.0f;
 
-    // 8b. Extract dominant 1x resonance point in [10 Hz .. gResMax1xFreq] at full 0.78125 Hz resolution
+    // 8b. Extract dominant 1x resonance point in [10 Hz .. gResMax1xFreq] at full FFT resolution
     const uint16_t resMaxFreq = gResMax1xFreq;
-    uint16_t resMaxBin = static_cast<uint16_t>(static_cast<float>(resMaxFreq) / kFreqBinWidthHz);
+    uint16_t resMaxBin = static_cast<uint16_t>(static_cast<float>(resMaxFreq) / curBinWidthHz);
     if (resMaxBin >= kHalfFftSize - 1U) {
       resMaxBin = kHalfFftSize - 2U;
     }
     uint16_t resBestK = 0U;
     float resBestAmp = 0.0f;
     for (uint16_t k = 1U; k <= resMaxBin; ++k) {
-      const float freqHz = static_cast<float>(k) * kFreqBinWidthHz;
+      const float freqHz = static_cast<float>(k) * curBinWidthHz;
       if (freqHz < kPeakMinFreqHz) {
         continue;
       }
@@ -672,7 +827,7 @@ void fftAnalysisTask(void* /*param*/) {
     }
     if (resBestK == 0U) {
       for (uint16_t k = 1U; k <= resMaxBin; ++k) {
-        const float freqHz = static_cast<float>(k) * kFreqBinWidthHz;
+        const float freqHz = static_cast<float>(k) * curBinWidthHz;
         if (freqHz >= kPeakMinFreqHz && avgSpec[k] > resBestAmp) {
           resBestAmp = avgSpec[k];
           resBestK = k;
@@ -696,7 +851,7 @@ void fftAnalysisTask(void* /*param*/) {
           delta = -0.5f;
         }
       }
-      resFreqHz = (static_cast<float>(resBestK) + delta) * kFreqBinWidthHz;
+      resFreqHz = (static_cast<float>(resBestK) + delta) * curBinWidthHz;
       if (resFreqHz < kPeakMinFreqHz) {
         resFreqHz = kPeakMinFreqHz;
       } else if (resFreqHz > static_cast<float>(resMaxFreq)) {
@@ -708,10 +863,8 @@ void fftAnalysisTask(void* /*param*/) {
     const ResPoint1x curResPt{frame.frameId, resFreqHz, resAmpG, resAmpVelMmS};
 
     // 9. Peak-preserving decimation to <= 260 points (257 bins) for the selected frequency range
-    const uint16_t binStep = (displayMaxFreq <= 200)   ? 1U
-                             : (displayMaxFreq <= 400) ? 2U
-                             : (displayMaxFreq <= 800) ? 4U
-                                                       : 8U;
+    const uint16_t rawBins = static_cast<uint16_t>(lroundf(static_cast<float>(displayMaxFreq) / curBinWidthHz));
+    const uint16_t binStep = (rawBins <= 256U) ? 1U : static_cast<uint16_t>((rawBins + 255U) / 256U);
 
     gWorkSnapshot.valid = true;
     gWorkSnapshot.clip = isClip;
@@ -722,8 +875,12 @@ void fftAnalysisTask(void* /*param*/) {
     gWorkSnapshot.activeAxis = activeAxis;
     gWorkSnapshot.avgCount = targetAvg;
     gWorkSnapshot.maxFreqHz = displayMaxFreq;
+    gWorkSnapshot.sampleRateHz = curSampleRateHz;
+    gWorkSnapshot.measuredSampleRateHz = curMeasuredFs;
+    gWorkSnapshot.velMaxHz = static_cast<uint16_t>(velBandMaxHz);
     gWorkSnapshot.specCount = kWebSpecBins;
-    gWorkSnapshot.specStepHz = kFreqBinWidthHz * static_cast<float>(binStep);
+    gWorkSnapshot.fftBinWidthHz = curBinWidthHz;
+    gWorkSnapshot.specStepHz = curBinWidthHz * static_cast<float>(binStep);
     gWorkSnapshot.rmsAccG = rmsAccG;
     gWorkSnapshot.rmsAccMs2 = rmsAccMs2;
     gWorkSnapshot.rmsVelMmS = rmsVelMmS;
@@ -740,6 +897,10 @@ void fftAnalysisTask(void* /*param*/) {
     gWorkSnapshot.spectrumG[0] = 0.0f;
     for (uint16_t i = 1; i < kWebSpecBins; ++i) {
       const uint16_t kStart = (i == 1U) ? 1U : static_cast<uint16_t>(i * binStep - (binStep / 2U));
+      if (kStart >= kHalfFftSize) {
+        gWorkSnapshot.spectrumG[i] = 0.0f;
+        continue;
+      }
       uint16_t kEnd = static_cast<uint16_t>(i * binStep + ((binStep - 1U) / 2U));
       if (kEnd >= kHalfFftSize) {
         kEnd = kHalfFftSize - 1U;
@@ -765,17 +926,20 @@ void fftAnalysisTask(void* /*param*/) {
     }
 
     // Print to Serial every ~1.28 s (every 16th hop at 80 ms/hop)
-    if (frame.frameId == kHopsPerWindow || (frame.frameId % kHopsPerWindow) == 0U) {
+    if (frame.frameId == curHopsPerWindow || (frame.frameId % 16U) == 0U) {
       Serial.printf(
-          "[Frame #%lu] Axis=%c(%c) Avg=%ux Range=0-%uHz | RMS_acc=%.4f g (%.3f m/s^2) | "
-          "RMS_vel(10-1000Hz)=%.3f mm/s | Dom=%.2f Hz (%.0f RPM) | PeakRaw=%u%s | OVR=%lu\n",
+          "[Frame #%lu] FS=%.1fHz(nom %u) Axis=%c(%c) Avg=%ux Range=0-%uHz | RMS_acc=%.4f g (%.3f m/s^2) | "
+          "RMS_vel(10-%uHz)=%.3f mm/s | Dom=%.2f Hz (%.0f RPM) | PeakRaw=%u%s | OVR=%lu\n",
           static_cast<unsigned long>(frame.frameId),
+          curMeasuredFs,
+          static_cast<unsigned int>(curSampleRateHz),
           activeAxis,
           selectedAxis,
           static_cast<unsigned int>(targetAvg),
           static_cast<unsigned int>(displayMaxFreq),
           rmsAccG,
           rmsAccMs2,
+          static_cast<unsigned int>(velBandMaxHz),
           rmsVelMmS,
           domFreqHz,
           domFreqHz * 60.0f,
@@ -790,12 +954,21 @@ void appendSpecValue(char* buf, size_t cap, size_t& pos, float val) {
   if (pos >= cap) {
     return;
   }
-  const long scaled = lroundf(val * 10000.0f);
   int n = 0;
-  if (scaled <= 0L) {
-    n = snprintf(buf + pos, cap - pos, "0");
+  if (val > 0.0f && val < 0.01f) {
+    const long scaled = lroundf(val * 100000.0f);
+    if (scaled <= 0L) {
+      n = snprintf(buf + pos, cap - pos, "0");
+    } else {
+      n = snprintf(buf + pos, cap - pos, "%ld.%05ld", scaled / 100000L, scaled % 100000L);
+    }
   } else {
-    n = snprintf(buf + pos, cap - pos, "%ld.%04ld", scaled / 10000L, scaled % 10000L);
+    const long scaled = lroundf(val * 10000.0f);
+    if (scaled <= 0L) {
+      n = snprintf(buf + pos, cap - pos, "0");
+    } else {
+      n = snprintf(buf + pos, cap - pos, "%ld.%04ld", scaled / 10000L, scaled % 10000L);
+    }
   }
   if (n > 0) {
     const size_t adv = static_cast<size_t>(n);
@@ -854,8 +1027,19 @@ void handleApiData(AsyncWebServerRequest* request) {
     xSemaphoreGive(gSnapshotMutex);
   }
 
-  if (!hasData) {
-    request->send(503, "application/json", "{\"error\":\"warming_up\"}");
+  if (gWarmupActive || !hasData) {
+    char resp[160];
+    snprintf(resp,
+             sizeof(resp),
+             "{\"warmingUp\":true,\"fs\":%u,\"warmupPct\":%u,\"maxFreq\":%u,\"selectedAxis\":\"%c\",\"avg\":%u}",
+             static_cast<unsigned int>(gWarmupFs),
+             static_cast<unsigned int>(gWarmupPct),
+             static_cast<unsigned int>(gDisplayMaxFreq),
+             gSelectedAxis,
+             static_cast<unsigned int>(gSpectrumAvgCount));
+    AsyncWebServerResponse* response = request->beginResponse(200, "application/json", resp);
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
     return;
   }
 
@@ -869,9 +1053,10 @@ void handleApiData(AsyncWebServerRequest* request) {
       cap,
       "{\"frame\":%lu,\"ovr\":%lu,\"clip\":%s,\"peakRaw\":%u,"
       "\"selectedAxis\":\"%c\",\"activeAxis\":\"%c\",\"avg\":%u,\"maxFreq\":%u,"
-      "\"resMax\":%u,\"df\":%.5f,\"rmsAccG\":%.4f,\"rmsAccMs2\":%.4f,"
+      "\"fs\":%u,\"fsReal\":%.2f,\"fftDf\":%.5f,\"velMaxHz\":%u,\"resMax\":%u,\"df\":%.5f,"
+      "\"rmsAccG\":%.4f,\"rmsAccMs2\":%.4f,"
       "\"rmsVel\":%.4f,\"rms3dG\":%.4f,\"rmsX\":%.4f,\"rmsY\":%.4f,\"rmsZ\":%.4f,"
-      "\"domFreq\":%.4f,\"domAmpG\":%.4f,\"domAmpVel\":%.4f,\"peaks\":[",
+      "\"domFreq\":%.4f,\"domAmpG\":%.5f,\"domAmpVel\":%.4f,\"peaks\":[",
       static_cast<unsigned long>(gHttpSnapshot.frameId),
       static_cast<unsigned long>(gHttpSnapshot.overrunCount),
       gHttpSnapshot.clip ? "true" : "false",
@@ -880,6 +1065,10 @@ void handleApiData(AsyncWebServerRequest* request) {
       gHttpSnapshot.activeAxis,
       static_cast<unsigned int>(gHttpSnapshot.avgCount),
       static_cast<unsigned int>(gHttpSnapshot.maxFreqHz),
+      static_cast<unsigned int>(gHttpSnapshot.sampleRateHz),
+      gHttpSnapshot.measuredSampleRateHz,
+      gHttpSnapshot.fftBinWidthHz,
+      static_cast<unsigned int>(gHttpSnapshot.velMaxHz),
       static_cast<unsigned int>(gResMax1xFreq),
       gHttpSnapshot.specStepHz,
       gHttpSnapshot.rmsAccG,
@@ -902,7 +1091,7 @@ void handleApiData(AsyncWebServerRequest* request) {
     const float vel = (freq >= kPeakMinFreqHz) ? ((ampG * kGravityMs2 * 1000.0f) / (kTwoPi * freq)) : 0.0f;
     n = snprintf(jsonBuf + pos,
                  cap - pos,
-                 "%s{\"f\":%.4f,\"g\":%.4f,\"v\":%.4f}",
+                 "%s{\"f\":%.4f,\"g\":%.5f,\"v\":%.4f}",
                  (i > 0) ? "," : "",
                  freq,
                  ampG,
@@ -1025,6 +1214,24 @@ void handleApiResMax(AsyncWebServerRequest* request) {
   }
 }
 
+void handleApiMode(AsyncWebServerRequest* request) {
+  if (request->hasParam("mode")) {
+    String mode = request->getParam("mode")->value();
+    mode.trim();
+    mode.toLowerCase();
+    if (mode == "res") {
+      gResonanceTabActive = true;
+      request->send(200, "application/json", "{\"ok\":true,\"mode\":\"res\"}");
+      return;
+    } else if (mode == "fft") {
+      gResonanceTabActive = false;
+      request->send(200, "application/json", "{\"ok\":true,\"mode\":\"fft\"}");
+      return;
+    }
+  }
+  request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_mode\"}");
+}
+
 void startWebInterface() {
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(kApIp, kApGateway, kApSubnet);
@@ -1045,6 +1252,8 @@ void startWebInterface() {
   gServer.on("/api/range", HTTP_GET, handleApiRange);
   gServer.on("/api/resmax", HTTP_POST, handleApiResMax);
   gServer.on("/api/resmax", HTTP_GET, handleApiResMax);
+  gServer.on("/api/mode", HTTP_POST, handleApiMode);
+  gServer.on("/api/mode", HTTP_GET, handleApiMode);
   gServer.begin();
 
   Serial.printf(
@@ -1064,7 +1273,7 @@ void setup() {
   Serial.begin(kSerialBaud);
   delay(200);
 
-  initButterworthHpf10Hz();
+  initButterworthHpf10Hz(static_cast<double>(kSampleRateHighHz));
 
   // Explicitly set CS = HIGH and SCK = HIGH before SPI.begin()
   pinMode(kPinAdxlCs, OUTPUT);

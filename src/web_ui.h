@@ -185,7 +185,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 
       <div class="card" id="velCard">
         <div class="card-label">
-          <span>СКЗ виброскорости (10–1000 Гц)</span>
+          <span id="velCardTitle">СКЗ виброскорости (10–1000 Гц)</span>
           <span class="badge" id="isoBadge">Зона —</span>
         </div>
         <div class="kpi"><span id="rmsVel">0.000</span><small>мм/с</small></div>
@@ -357,8 +357,15 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     document.getElementById('clipBadge').classList.toggle('active', isClip);
     document.getElementById('accCard').classList.toggle('clip-alert', isClip);
 
+    const curFs = d.fs || 3200;
+    const curVelMax = d.velMaxHz || (curFs === 800 ? 400 : 1000);
+    const curFftDf = d.fftDf || (curFs / 4096);
+    const fmtG = v => v.toFixed(v > 0 && v < 0.01 ? 5 : 4);
+
     document.getElementById('connDot').className = 'dot ok';
-    document.getElementById('connText').textContent = 'Онлайн (80 мс · 12.5 Гц)';
+    document.getElementById('connDot').style.background = '';
+    document.getElementById('connText').textContent =
+      'Онлайн (' + (d.fsReal ? d.fsReal.toFixed(1) : curFs) + ' Гц · 80 мс)';
     document.getElementById('frameMeta').textContent =
       'Кадр #' + d.frame + ' | Ось: ' + d.activeAxis +
       (d.selectedAxis === 'A' ? ' (Авто)' : ' (Ручн.)') +
@@ -373,6 +380,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       '3D RMS: ' + d.rms3dG.toFixed(4) + ' g | X: ' + d.rmsX.toFixed(4) +
       ' Y: ' + d.rmsY.toFixed(4) + ' Z: ' + d.rmsZ.toFixed(4);
 
+    document.getElementById('velCardTitle').textContent = 'СКЗ виброскорости (10–' + curVelMax + ' Гц)';
     const velEl = document.getElementById('rmsVel');
     velEl.textContent = d.rmsVel.toFixed(3);
     const iso = getIsoInfo(d.rmsVel);
@@ -380,7 +388,8 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     const badge = document.getElementById('isoBadge');
     badge.textContent = iso.label;
     badge.style.background = iso.color;
-    document.getElementById('isoDesc').textContent = iso.desc;
+    document.getElementById('isoDesc').textContent =
+      iso.desc + (curFs === 800 ? ' [Hi-Sens 800 Гц: полоса до 400 Гц]' : '');
     document.getElementById('velCard').style.borderColor = iso.color;
 
     ['A','B','C','D'].forEach(z => {
@@ -392,11 +401,12 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 
     document.getElementById('rangeBadge').textContent = '0–' + viewMaxFreq + ' Гц';
     document.getElementById('chartTitle').textContent =
-      'Спектр БПФ (0–' + viewMaxFreq + ' Гц, пики/мм/с от 10 Гц, БПФ 4096 · Блэкман-Харрис · шаг 0.78 Гц · \u00B14g)';
+      'Спектр БПФ (0–' + viewMaxFreq + ' Гц, пики/мм/с от 10 Гц, БПФ 4096 · Блэкман-Харрис · шаг ' +
+      curFftDf.toFixed(3) + ' Гц' + (curFs === 800 ? ' · Hi-Sens 800 Гц' : ' · 3200 Гц') + ' · \u00B14g)';
     document.getElementById('domFreq').textContent = d.domFreq.toFixed(2);
     document.getElementById('domRpm').textContent = Math.round(d.domFreq * 60);
     document.getElementById('domAmpMeta').textContent =
-      'Пик: ' + d.domAmpG.toFixed(4) + ' g (' + d.domAmpVel.toFixed(2) + ' мм/с)';
+      'Пик: ' + fmtG(d.domAmpG) + ' g (' + d.domAmpVel.toFixed(2) + ' мм/с)';
 
     document.querySelectorAll('#axisSeg button').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.axis === d.selectedAxis);
@@ -416,7 +426,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       div.innerHTML =
         '<span>#' + (idx + 1) + ' (' + Math.round(p.f * 60) + ' об/мин)</span>' +
         '<b>' + p.f.toFixed(2) + ' Гц</b>' +
-        '<span>' + p.g.toFixed(4) + ' g · ' + p.v.toFixed(2) + ' мм/с</span>';
+        '<span>' + fmtG(p.g) + ' g · ' + p.v.toFixed(2) + ' мм/с</span>';
       peaksList.appendChild(div);
     });
   }
@@ -449,7 +459,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     if(activeTab !== 'fftTab') return;
     const {w, h} = setupHiDpiCanvas(canvas, ctx);
 
-    const padL = 54, padR = 24, padT = 22, padB = 34;
+    const padL = 54, padR = 28, padT = 22, padB = 34;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
@@ -471,7 +481,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       }
     }
 
-    let maxVal = chartUnit === 'g' ? 0.02 : 1.0;
+    let maxVal = chartUnit === 'g' ? 0.002 : 0.10;
     if(spec){
       for(let k = 1; k <= maxVisibleBin; k++){
         const val = binToUnitValue(spec[k], k, chartUnit, df);
@@ -486,7 +496,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 
     ctx.strokeStyle = '#1e293b';
     ctx.lineWidth = 1;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = (pw < 380 ? '10px' : '11px') + ' system-ui, sans-serif';
     ctx.fillStyle = '#8ea0b8';
 
     for(let i = 0; i <= 5; i++){
@@ -494,7 +504,11 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
       const yVal = maxVal * i / 5;
       ctx.textAlign = 'right';
-      ctx.fillText(chartUnit === 'g' ? yVal.toFixed(3) : yVal.toFixed(1), padL - 6, y + 4);
+      ctx.fillText(
+        chartUnit === 'g' ? yVal.toFixed(maxVal < 0.02 ? 4 : 3) : yVal.toFixed(maxVal < 1.0 ? 2 : 1),
+        padL - 6,
+        y + 4
+      );
     }
 
     const xStep = getXStep(viewMaxFreq, pw);
@@ -503,12 +517,14 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
       if(f === viewMaxFreq){
         ctx.textAlign = 'right';
-        ctx.fillText(f + ' Гц', padL + pw, padT + ph + 20);
+        ctx.fillText(String(f), padL + pw + 4, padT + ph + 20);
       } else {
         ctx.textAlign = f === 0 ? 'left' : 'center';
         ctx.fillText(String(f), x, padT + ph + 20);
       }
     }
+    ctx.textAlign = 'left';
+    ctx.fillText('Гц', padL + pw + 7, padT + ph + 20);
 
     if(!spec) return;
 
@@ -582,7 +598,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
   function updateHover(clientX){
     if(!lastData || !lastData.spec) return;
     const rect = canvas.getBoundingClientRect();
-    const padL = 54, padR = 24;
+    const padL = 54, padR = 28;
     const pw = rect.width - padL - padR;
     const relX = clientX - rect.left - padL;
     if(relX < 0 || relX > pw){
@@ -603,7 +619,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 
     tooltip.innerHTML =
       '<b>' + f.toFixed(2) + ' Гц</b> (' + Math.round(f * 60) + ' об/мин)<br>' +
-      ampG.toFixed(4) + ' g · ' + ampMs2.toFixed(3) + ' м/с²<br>' +
+      ampG.toFixed(ampG > 0 && ampG < 0.01 ? 5 : 4) + ' g · ' + ampMs2.toFixed(3) + ' м/с²<br>' +
       velMmS.toFixed(2) + ' мм/с';
     tooltip.style.display = 'block';
     const tx = Math.min(rect.width - 175, Math.max(8, clientX - rect.left + 12));
@@ -1124,6 +1140,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     activeTab = tabId;
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === activeTab));
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === activeTab));
+    postWithTimeout('/api/mode?mode=' + (activeTab === 'resTab' ? 'res' : 'fft'));
     if(activeTab === 'fftTab'){
       drawChart();
     } else {
@@ -1245,6 +1262,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     resPinnedFreq = -1;
     resHoverFreq = -1;
     resTooltip.style.display = 'none';
+    postWithTimeout('/api/mode?mode=res');
     postWithTimeout('/api/resmax?max=' + max1xFreq);
     updateResonanceUI();
     drawResonanceChart();
@@ -1343,14 +1361,18 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
   document.getElementById('csvBtn').addEventListener('click', () => {
     if(!lastData || !lastData.spec) return;
     const df = getDf();
+    const curFs = lastData.fs || 3200;
+    const curFftDf = lastData.fftDf || (curFs / 4096);
     const lines = [
       '# Frame,' + lastData.frame,
       '# ActiveAxis,' + lastData.activeAxis,
-      '# SampleRate_Hz,3200',
+      '# SampleRate_Hz,' + curFs,
+      '# SampleRate_Real_Hz,' + (lastData.fsReal || curFs).toFixed(2),
       '# FFTSize,4096',
+      '# FFT_BinStep_Hz,' + curFftDf.toFixed(5),
       '# Window,Blackman-Harris',
       '# Range_g,+-4g_FULL_RES',
-      '# FreqStep_Hz,' + df.toFixed(5),
+      '# DisplayFreqStep_Hz,' + df.toFixed(5),
       '# HPF_Butterworth_2nd_Hz,10',
       '# SpectrumAvg,' + (lastData.avg || 1),
       '# DisplayRange_Hz,0-' + viewMaxFreq,
@@ -1394,13 +1416,39 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       const res = await fetch(url, {cache:'no-store', signal: controller.signal});
       if(!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
+      if(data && data.warmingUp){
+        const dot = document.getElementById('connDot');
+        dot.className = 'dot';
+        dot.style.background = '#eab308';
+        document.getElementById('connText').textContent =
+          'Прогрев ' + (data.fs || 800) + ' Гц (' + (data.warmupPct || 0) + '%)';
+        if(Date.now() >= rangeLockUntil && data.maxFreq){
+          viewMaxFreq = data.maxFreq;
+        }
+        document.querySelectorAll('#rangeSeg button').forEach(btn => {
+          btn.classList.toggle('active', Number(btn.dataset.range) === viewMaxFreq);
+        });
+        if(data.selectedAxis){
+          document.querySelectorAll('#axisSeg button').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.axis === data.selectedAxis);
+          });
+        }
+        if(data.avg){
+          document.querySelectorAll('#avgSeg button').forEach(btn => {
+            btn.classList.toggle('active', Number(btn.dataset.avg) === data.avg);
+          });
+        }
+        return;
+      }
       lastData = data;
       lastPolledFrameId = data.frame || 0;
       updateCards(data);
       drawChart();
       processResonanceFrame(data);
     } catch(err){
-      document.getElementById('connDot').className = 'dot err';
+      const dot = document.getElementById('connDot');
+      dot.className = 'dot err';
+      dot.style.background = '';
       document.getElementById('connText').textContent =
         err && err.name === 'AbortError' ? 'Таймаут ответа (>1 с)' : 'Нет связи с датчиком';
     } finally {
