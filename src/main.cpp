@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <esp_heap_caps.h>
+#include <esp_wifi.h>
 
 #include "web_ui.h"
 
@@ -15,6 +17,7 @@ namespace {
 // Wi-Fi Access Point configuration
 constexpr char kApSsid[] = "VibroAnalyzer";
 constexpr char kApPass[] = "12345678";
+constexpr uint8_t kApChannel = 1;
 const IPAddress kApIp(192, 168, 4, 1);
 const IPAddress kApGateway(192, 168, 4, 1);
 const IPAddress kApSubnet(255, 255, 255, 0);
@@ -45,48 +48,75 @@ constexpr uint8_t kSpiMultiByteBit = 0x40;
 constexpr uint8_t kExpectedDevid = 0xE5;
 
 // ADXL345 configuration values
-constexpr uint8_t kBwRate3200Hz = 0x0F;         // Normal power, 3200 Hz ODR (1600 Hz BW)
-constexpr uint8_t kDataFormatFullRes16g = 0x0B; // 4-wire SPI, FULL_RES=1, +/-16g (256 LSB/g)
-constexpr uint8_t kFifoStreamMode = 0x80;       // Stream mode (no watermark interrupt)
+constexpr uint8_t kBwRate3200Hz = 0x0F;       // Normal power, 3200 Hz ODR (1600 Hz BW)
+constexpr uint8_t kDataFormatFullRes4g = 0x09; // 4-wire SPI, FULL_RES=1, +/-4g (3.9 mg/LSB, 256 LSB/g)
+constexpr uint8_t kFifoStreamMode = 0x80;     // Stream mode (no watermark interrupt)
 constexpr uint8_t kIntOverrunBit = 0x01;
 constexpr uint8_t kPowerCtlMeasure = 0x08;
+constexpr uint16_t kClipThresholdLsb = 1000;  // Saturation warning threshold in +/-4g FULL_RES mode
 
 constexpr float kAdxlLsbToG = 1.0f / 256.0f;
 constexpr float kGravityMs2 = 9.80665f;
 constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kSqrt2 = 1.41421356237309504880f;
 
-// Acquisition, filter & FFT configuration (1024-pt FFT @ 3200 Hz = 320 ms per frame)
-constexpr uint16_t kFftSize = 1024;
+// Acquisition, filter & FFT configuration
+// 4096-pt FFT @ 3200 Hz (df = 0.78125 Hz) with 93.75% overlap (256-sample hop = 80 ms update, 12.5 fps)
+constexpr uint16_t kFftSize = 4096;
+constexpr uint16_t kHopSize = 256;
+constexpr uint8_t kHopsPerWindow = kFftSize / kHopSize; // 16
+constexpr uint16_t kHalfFftSize = kFftSize / 2;         // 2048
 constexpr float kSampleRateHz = 3200.0f;
-constexpr float kFreqBinWidthHz = kSampleRateHz / static_cast<float>(kFftSize); // 3.125 Hz
+constexpr float kFreqBinWidthHz = kSampleRateHz / static_cast<float>(kFftSize); // 0.78125 Hz
 constexpr float kHpfCutoffHz = 10.0f;
 constexpr float kVelBandMinHz = 10.0f;
 constexpr float kVelBandMaxHz = 1000.0f; // ISO 10816 velocity band: 10-1000 Hz
 constexpr float kPeakMinFreqHz = 10.0f;
-// Equivalent noise bandwidth factor for Hann window spectral integration
-constexpr float kHannEnbw = 1.5f;
+// Equivalent noise bandwidth factor for 4-term Blackman-Harris window
+constexpr float kBlackmanHarrisEnbw = 2.00435f;
 constexpr size_t kTopFreqCount = 5;
-constexpr size_t kBufferCount = 3;
-constexpr size_t kMaxAvgFrames = 8;
+constexpr size_t kBufferCount = 4;
+constexpr size_t kMaxAvgFrames = 4; // 1x / 2x / 4x
+constexpr uint16_t kMaxWebSpecPoints = 260;
+constexpr uint16_t kWebSpecBins = 257; // DC + 256 decimated bins (<= kMaxWebSpecPoints)
 
-const SPISettings kAdxlSpiSettings(1000000, MSBFIRST, SPI_MODE3);
+// On-ESP32 ring buffer of high-rate 1x resonance points (80 ms/hop -> 48 pts = 3.84 s)
+constexpr uint8_t kResRingSize = 48;
+constexpr uint8_t kMaxBatchResPoints = 32;
+constexpr uint16_t kResMaxFreqMin = 25;
+constexpr uint16_t kResMaxFreqMax = 400;
+
+// Fixed-point scaling for compact DRAM footprint without losing ADXL345 resolution
+constexpr float kSlidingScale = 2048.0f; // 0.488 mg/LSB, +/-16g range in int16_t
+constexpr float kSlidingInvScale = 1.0f / kSlidingScale;
+constexpr float kSpecScale = 8192.0f;    // 0.000122 g/LSB, max 7.999 g in uint16_t
+constexpr float kSpecInvScale = 1.0f / kSpecScale;
+
+const SPISettings kAdxlSpiSettings(kSpiClockHz, MSBFIRST, SPI_MODE3);
 
 struct TriAxialBuffer {
-  int16_t x[kFftSize];
-  int16_t y[kFftSize];
-  int16_t z[kFftSize];
+  int16_t x[kHopSize];
+  int16_t y[kHopSize];
+  int16_t z[kHopSize];
 };
 
 struct SampleFrame {
   uint8_t bufferIndex;
   uint32_t frameId;
   uint32_t overrunCount;
+  uint16_t maxAbsRaw;
 };
 
 struct FreqPeak {
   float frequencyHz;
   float amplitudeG;
+};
+
+struct ResPoint1x {
+  uint32_t frameId;
+  float freqHz;
+  float ampG;
+  float ampVelMmS;
 };
 
 // 2nd-order Butterworth High-Pass Filter (Direct Form I, double precision)
@@ -108,12 +138,16 @@ struct BiquadHpfState {
 
 struct WebSnapshot {
   bool valid;
+  bool clip;
+  uint16_t peakRawLsb;
   uint32_t frameId;
   uint32_t overrunCount;
   char selectedAxis;
   char activeAxis;
   uint8_t avgCount;
   uint16_t maxFreqHz;
+  uint16_t specCount;
+  float specStepHz;
   float rmsAccG;
   float rmsAccMs2;
   float rmsVelMmS;
@@ -126,30 +160,33 @@ struct WebSnapshot {
   float domAmpVelMmS;
   size_t peakCount;
   FreqPeak topPeaks[kTopFreqCount];
-  float spectrumG[kFftSize / 2];
+  float spectrumG[kMaxWebSpecPoints];
 };
 
-// Buffers for Core 0 acquisition and Core 1 DSP/Web
+// Static buffers for acquisition and AsyncWebServer; large DSP work buffers allocated once at boot
 TriAxialBuffer gSampleBuffers[kBufferCount];
-float gFilteredX[kFftSize];
-float gFilteredY[kFftSize];
-float gFilteredZ[kFftSize];
-float gFftReal[kFftSize];
-float gFftImag[kFftSize];
-float gSpecHistory[kMaxAvgFrames][kFftSize / 2];
-float gAveragedSpec[kFftSize / 2];
+int16_t* gSlidingX = nullptr;
+int16_t* gSlidingY = nullptr;
+int16_t* gSlidingZ = nullptr;
+float* gFftReal = nullptr;
+float* gFftImag = nullptr;
+uint16_t* gSpecHistory = nullptr; // Flat [kMaxAvgFrames * kHalfFftSize]
 
 BiquadHpfCoeffs gHpfCoeffs = {};
 BiquadHpfState gHpfX = {};
 BiquadHpfState gHpfY = {};
 BiquadHpfState gHpfZ = {};
 
-WebSnapshot gSnapshots[2] = {};
-volatile uint8_t gPublishedIdx = 0;
+WebSnapshot gWorkSnapshot = {};
+WebSnapshot gWebSnapshot = {};
 WebSnapshot gHttpSnapshot = {};
-char gJsonBuffer[8192];
+ResPoint1x gResRing[kResRingSize] = {};
+uint8_t gResRingHead = 0;
+uint8_t gResRingCount = 0;
+ResPoint1x gHttpResBatch[kMaxBatchResPoints] = {};
+char gJsonBuffers[2][4096];
+uint8_t gJsonBufIdx = 0;
 
-ArduinoFFT<float> gFft(gFftReal, gFftImag, kFftSize, kSampleRateHz);
 AsyncWebServer gServer(80);
 
 QueueHandle_t gFreeBufferQueue = nullptr;
@@ -157,8 +194,14 @@ QueueHandle_t gReadyFrameQueue = nullptr;
 SemaphoreHandle_t gSnapshotMutex = nullptr;
 
 volatile char gSelectedAxis = 'A';       // 'A'=Auto, 'X', 'Y', 'Z'
-volatile uint8_t gSpectrumAvgCount = 1;  // 1, 4, 8
-volatile uint16_t gDisplayMaxFreq = 1600; // 400, 800, 1600
+volatile uint8_t gSpectrumAvgCount = 1;  // 1, 2, 4
+volatile uint16_t gDisplayMaxFreq = 1600; // 200, 400, 800, 1600
+volatile uint16_t gResMax1xFreq = 100;    // 25..400 Hz for 1x ring buffer extraction
+
+inline uint16_t absRaw16(int16_t v) {
+  const int32_t wide = static_cast<int32_t>(v);
+  return static_cast<uint16_t>((wide < 0) ? -wide : wide);
+}
 
 void initButterworthHpf10Hz() {
   constexpr double kPi = 3.14159265358979323846;
@@ -176,10 +219,10 @@ void initButterworthHpf10Hz() {
   gHpfCoeffs.a2 = (1.0 - alpha) / a0;
 }
 
-float filterAxisAndComputeRms(const int16_t* rawSamples, float* outFilteredG, BiquadHpfState& state) {
+double filterAxisHop(const int16_t* rawHop, int16_t* dstSlidingSlot, BiquadHpfState& state) {
   double sumSqG = 0.0;
-  for (uint16_t i = 0; i < kFftSize; ++i) {
-    const double x0 = static_cast<double>(rawSamples[i]) * static_cast<double>(kAdxlLsbToG);
+  for (uint16_t i = 0; i < kHopSize; ++i) {
+    const double x0 = static_cast<double>(rawHop[i]) * static_cast<double>(kAdxlLsbToG);
     if (!state.initialized) {
       // Pre-load static DC offset so b0+b1+b2=0 yields zero startup transient
       state.x1 = x0;
@@ -197,11 +240,17 @@ float filterAxisAndComputeRms(const int16_t* rawSamples, float* outFilteredG, Bi
     state.y2 = state.y1;
     state.y1 = y0;
 
-    outFilteredG[i] = static_cast<float>(y0);
+    long scaled = lroundf(static_cast<float>(y0) * kSlidingScale);
+    if (scaled > 32767L) {
+      scaled = 32767L;
+    } else if (scaled < -32767L) {
+      scaled = -32767L;
+    }
+    dstSlidingSlot[i] = static_cast<int16_t>(scaled);
     sumSqG += y0 * y0;
   }
 
-  return sqrtf(static_cast<float>(sumSqG / static_cast<double>(kFftSize)));
+  return sumSqG;
 }
 
 uint8_t readAdxlRegister(uint8_t reg) {
@@ -282,7 +331,7 @@ bool initAdxl345() {
 
   writeAdxlRegister(kRegPowerCtl, 0x00);
   writeAdxlRegister(kRegIntEnable, 0x00);
-  writeAdxlRegister(kRegDataFormat, kDataFormatFullRes16g);
+  writeAdxlRegister(kRegDataFormat, kDataFormatFullRes4g);
   writeAdxlRegister(kRegBwRate, kBwRate3200Hz);
   writeAdxlRegister(kRegFifoCtl, kFifoStreamMode);
   drainAdxlFifo();
@@ -296,24 +345,26 @@ bool initAdxl345() {
   const uint8_t regFifoCtl = readAdxlRegister(kRegFifoCtl);
   const uint8_t regPwrCtl = readAdxlRegister(kRegPowerCtl);
 
-  if (regBwRate != kBwRate3200Hz || regDataFmt != kDataFormatFullRes16g ||
+  if (regBwRate != kBwRate3200Hz || regDataFmt != kDataFormatFullRes4g ||
       regFifoCtl != kFifoStreamMode || regPwrCtl != kPowerCtlMeasure) {
     Serial.printf(
         "ADXL345 REG ERROR: BW_RATE=0x%02X(0x%02X) DATA_FMT=0x%02X(0x%02X) "
         "FIFO_CTL=0x%02X(0x%02X) PWR=0x%02X(0x%02X)\n",
-        regBwRate, kBwRate3200Hz, regDataFmt, kDataFormatFullRes16g,
+        regBwRate, kBwRate3200Hz, regDataFmt, kDataFormatFullRes4g,
         regFifoCtl, kFifoStreamMode, regPwrCtl, kPowerCtlMeasure);
     return false;
   }
 
   Serial.printf(
-      "ADXL345 4-wire SPI OK (clk=%lu Hz, DEVID=0x%02X, BW_RATE=0x%02X, DATA_FMT=0x%02X, FIFO_CTL=0x%02X, HPF=%.0f Hz)\n",
+      "ADXL345 4-wire SPI OK (clk=%lu Hz, DEVID=0x%02X, BW_RATE=0x%02X, DATA_FMT=0x%02X +/-4g FULL_RES, "
+      "FIFO_CTL=0x%02X, HPF=%.0f Hz, CLIP>=%u LSB)\n",
       static_cast<unsigned long>(kSpiClockHz),
       devid,
       regBwRate,
       regDataFmt,
       regFifoCtl,
-      kHpfCutoffHz);
+      kHpfCutoffHz,
+      static_cast<unsigned int>(kClipThresholdLsb));
   return true;
 }
 
@@ -350,6 +401,7 @@ void collectorTask(void* /*param*/) {
   size_t sampleIdx = 0;
   uint32_t frameId = 0;
   uint32_t overrunCount = 0;
+  uint16_t maxAbsRaw = 0;
   TickType_t lastWakeTime = xTaskGetTickCount();
 
   for (;;) {
@@ -368,14 +420,21 @@ void collectorTask(void* /*param*/) {
         int16_t rawZ = 0;
         readAdxlFifoSampleXYZ(rawX, rawY, rawZ);
 
+        const uint16_t ax = absRaw16(rawX);
+        const uint16_t ay = absRaw16(rawY);
+        const uint16_t az = absRaw16(rawZ);
+        if (ax > maxAbsRaw) maxAbsRaw = ax;
+        if (ay > maxAbsRaw) maxAbsRaw = ay;
+        if (az > maxAbsRaw) maxAbsRaw = az;
+
         TriAxialBuffer& buf = gSampleBuffers[activeBufIdx];
         buf.x[sampleIdx] = rawX;
         buf.y[sampleIdx] = rawY;
         buf.z[sampleIdx] = rawZ;
         ++sampleIdx;
 
-        if (sampleIdx == kFftSize) {
-          SampleFrame frame{activeBufIdx, ++frameId, overrunCount};
+        if (sampleIdx == kHopSize) {
+          SampleFrame frame{activeBufIdx, ++frameId, overrunCount, maxAbsRaw};
           uint8_t nextBufIdx = activeBufIdx;
           if (xQueueReceive(gFreeBufferQueue, &nextBufIdx, 0) == pdTRUE) {
             xQueueSend(gReadyFrameQueue, &frame, 0);
@@ -383,6 +442,7 @@ void collectorTask(void* /*param*/) {
           }
           sampleIdx = 0;
           overrunCount = 0;
+          maxAbsRaw = 0;
         }
       }
       entries = readAdxlRegister(kRegFifoStatus) & 0x3F;
@@ -391,7 +451,16 @@ void collectorTask(void* /*param*/) {
 }
 
 void fftAnalysisTask(void* /*param*/) {
+  // Precompile 2048 symmetric Blackman-Harris window weights once (avoids 6144 cos() calls every 80 ms)
+  ArduinoFFT<float> fft(gFftReal, gFftImag, kFftSize, kSampleRateHz, true);
   SampleFrame frame{};
+  uint8_t hopSlot = 0;
+  uint8_t hopsFilled = 0;
+  double hopSumSqX[kHopsPerWindow] = {};
+  double hopSumSqY[kHopsPerWindow] = {};
+  double hopSumSqZ[kHopsPerWindow] = {};
+  uint16_t hopMaxAbs[kHopsPerWindow] = {};
+
   size_t historyHead = 0;
   size_t historyCount = 0;
   char prevActiveAxis = '\0';
@@ -401,41 +470,72 @@ void fftAnalysisTask(void* /*param*/) {
       continue;
     }
 
+    // 1. Apply continuous 10 Hz 2nd-order Butterworth HPF to incoming 256-sample hop (80 ms)
     const TriAxialBuffer& buf = gSampleBuffers[frame.bufferIndex];
+    const size_t slotOffset = static_cast<size_t>(hopSlot) * kHopSize;
+    hopSumSqX[hopSlot] = filterAxisHop(buf.x, gSlidingX + slotOffset, gHpfX);
+    hopSumSqY[hopSlot] = filterAxisHop(buf.y, gSlidingY + slotOffset, gHpfY);
+    hopSumSqZ[hopSlot] = filterAxisHop(buf.z, gSlidingZ + slotOffset, gHpfZ);
+    hopMaxAbs[hopSlot] = frame.maxAbsRaw;
 
-    // 1. Apply continuous 10 Hz 2nd-order Butterworth HPF across all 3 axes and compute RMS
-    const float rmsX = filterAxisAndComputeRms(buf.x, gFilteredX, gHpfX);
-    const float rmsY = filterAxisAndComputeRms(buf.y, gFilteredY, gHpfY);
-    const float rmsZ = filterAxisAndComputeRms(buf.z, gFilteredZ, gHpfZ);
-
-    // Release raw sample buffer back to Core 0 immediately
+    // Release raw sample buffer back to collector immediately
     xQueueSend(gFreeBufferQueue, &frame.bufferIndex, portMAX_DELAY);
 
-    const float rmsTotalG = sqrtf(rmsX * rmsX + rmsY * rmsY + rmsZ * rmsZ);
+    hopSlot = static_cast<uint8_t>((hopSlot + 1U) % kHopsPerWindow);
+    if (hopsFilled < kHopsPerWindow) {
+      ++hopsFilled;
+    }
+    if (hopsFilled < kHopsPerWindow) {
+      continue;
+    }
 
-    // 2. Select active axis (Auto or Manual X/Y/Z)
+    // 2. Compute 4096-sample RMS per axis and peak raw amplitude for CLIP detection
+    double sumSqX = 0.0;
+    double sumSqY = 0.0;
+    double sumSqZ = 0.0;
+    uint16_t windowMaxAbsRaw = 0;
+    for (uint8_t h = 0; h < kHopsPerWindow; ++h) {
+      sumSqX += hopSumSqX[h];
+      sumSqY += hopSumSqY[h];
+      sumSqZ += hopSumSqZ[h];
+      if (hopMaxAbs[h] > windowMaxAbsRaw) {
+        windowMaxAbsRaw = hopMaxAbs[h];
+      }
+    }
+
+    const float rmsX = sqrtf(static_cast<float>(sumSqX / static_cast<double>(kFftSize)));
+    const float rmsY = sqrtf(static_cast<float>(sumSqY / static_cast<double>(kFftSize)));
+    const float rmsZ = sqrtf(static_cast<float>(sumSqZ / static_cast<double>(kFftSize)));
+    const float rmsTotalG = sqrtf(rmsX * rmsX + rmsY * rmsY + rmsZ * rmsZ);
+    const bool isClip = (windowMaxAbsRaw >= kClipThresholdLsb);
+
+    // 3. Select active axis (Auto or Manual X/Y/Z)
     const char selectedAxis = gSelectedAxis;
     char activeAxis = 'X';
-    const float* activeFiltered = gFilteredX;
+    const int16_t* activeSliding = gSlidingX;
     float activeRmsG = rmsX;
 
-    if (selectedAxis == 'Y') {
+    if (selectedAxis == 'X') {
+      activeAxis = 'X';
+      activeSliding = gSlidingX;
+      activeRmsG = rmsX;
+    } else if (selectedAxis == 'Y') {
       activeAxis = 'Y';
-      activeFiltered = gFilteredY;
+      activeSliding = gSlidingY;
       activeRmsG = rmsY;
     } else if (selectedAxis == 'Z') {
       activeAxis = 'Z';
-      activeFiltered = gFilteredZ;
+      activeSliding = gSlidingZ;
       activeRmsG = rmsZ;
     } else {
       if (rmsY > activeRmsG) {
         activeAxis = 'Y';
-        activeFiltered = gFilteredY;
+        activeSliding = gSlidingY;
         activeRmsG = rmsY;
       }
       if (rmsZ > activeRmsG) {
         activeAxis = 'Z';
-        activeFiltered = gFilteredZ;
+        activeSliding = gSlidingZ;
         activeRmsG = rmsZ;
       }
     }
@@ -446,72 +546,87 @@ void fftAnalysisTask(void* /*param*/) {
       prevActiveAxis = activeAxis;
     }
 
-    // 3. Remove any residual frame mean and populate FFT input arrays
-    double meanSum = 0.0;
+    // 4. Copy 4096 chronological samples from ring buffer into hardware-float FFT arrays
+    const size_t startIdx = static_cast<size_t>(hopSlot) * kHopSize;
+    float meanSum = 0.0f;
     for (uint16_t i = 0; i < kFftSize; ++i) {
-      meanSum += static_cast<double>(activeFiltered[i]);
+      const size_t idx = (startIdx + i) & (kFftSize - 1U);
+      const float val = static_cast<float>(activeSliding[idx]) * kSlidingInvScale;
+      gFftReal[i] = val;
+      meanSum += val;
     }
-    const float residualMean = static_cast<float>(meanSum / static_cast<double>(kFftSize));
-
+    const float residualMean = meanSum / static_cast<float>(kFftSize);
     for (uint16_t i = 0; i < kFftSize; ++i) {
-      gFftReal[i] = activeFiltered[i] - residualMean;
+      gFftReal[i] -= residualMean;
       gFftImag[i] = 0.0f;
     }
 
-    // 4. Apply Hann window (with compensation) and compute 1024-pt FFT
-    gFft.windowing(FFTWindow::Hann, FFTDirection::Forward, true);
-    gFft.compute(FFTDirection::Forward);
-    gFft.complexToMagnitude();
+    // 5. Compute 4096-pt Blackman-Harris FFT completely lock-free (no mutex held)
+    fft.windowing(FFTWindow::Blackman_Harris, FFTDirection::Forward, true);
+    fft.compute(FFTDirection::Forward);
+    fft.complexToMagnitude();
 
-    constexpr uint16_t kHalfSize = kFftSize / 2;
-    gSpecHistory[historyHead][0] = 0.0f;
-    for (uint16_t k = 1; k < kHalfSize; ++k) {
-      gSpecHistory[historyHead][k] = gFftReal[k] / static_cast<float>(kFftSize);
+    // Note: arduinoFFT v2.0.4 _WindowCompensationFactors already includes the *2 single-sided factor,
+    // so vReal[k] / kFftSize yields the true one-sided peak amplitude in g.
+    uint16_t* const curSpecSlot = gSpecHistory + (historyHead * kHalfFftSize);
+    curSpecSlot[0] = 0U;
+    for (uint16_t k = 1; k < kHalfFftSize; ++k) {
+      const float ampG = gFftReal[k] / static_cast<float>(kFftSize);
+      long scaled = lroundf(ampG * kSpecScale);
+      if (scaled <= 0L) {
+        curSpecSlot[k] = 0U;
+      } else if (scaled >= 65535L) {
+        curSpecSlot[k] = 65535U;
+      } else {
+        curSpecSlot[k] = static_cast<uint16_t>(scaled);
+      }
     }
 
-    historyHead = (historyHead + 1) % kMaxAvgFrames;
+    historyHead = (historyHead + 1U) % kMaxAvgFrames;
     if (historyCount < kMaxAvgFrames) {
       ++historyCount;
     }
 
-    // 5. Spectrum averaging (1 / 4 / 8 frames)
+    // 6. Average 1 / 2 / 4 spectrum frames reusing gFftImag as float scratch buffer
     const uint8_t targetAvg = gSpectrumAvgCount;
     const size_t framesToAvg = (historyCount < targetAvg) ? historyCount : targetAvg;
+    const float invFrames = 1.0f / static_cast<float>(framesToAvg);
+    float* const avgSpec = gFftImag;
 
-    gAveragedSpec[0] = 0.0f;
-    for (uint16_t k = 1; k < kHalfSize; ++k) {
-      float sum = 0.0f;
+    avgSpec[0] = 0.0f;
+    for (uint16_t k = 1; k < kHalfFftSize; ++k) {
+      uint32_t sum = 0;
       for (size_t m = 0; m < framesToAvg; ++m) {
-        const size_t idx = (historyHead + kMaxAvgFrames - 1 - m) % kMaxAvgFrames;
-        sum += gSpecHistory[idx][k];
+        const size_t idx = (historyHead + kMaxAvgFrames - 1U - m) % kMaxAvgFrames;
+        sum += gSpecHistory[idx * kHalfFftSize + k];
       }
-      gAveragedSpec[k] = sum / static_cast<float>(framesToAvg);
+      avgSpec[k] = static_cast<float>(sum) * invFrames * kSpecInvScale;
     }
 
-    // 6. Compute ISO 10816 RMS velocity strictly in 10-1000 Hz band
-    double sumVelRmsSqMm2s2 = 0.0;
-    for (uint16_t k = 1; k < kHalfSize; ++k) {
+    // 7. Compute ISO 10816 RMS velocity strictly in 10-1000 Hz band
+    float sumVelRmsSq = 0.0f;
+    for (uint16_t k = 1; k < kHalfFftSize; ++k) {
       const float freqHz = static_cast<float>(k) * kFreqBinWidthHz;
       if (freqHz >= kVelBandMinHz && freqHz <= kVelBandMaxHz) {
-        const float ampMs2 = gAveragedSpec[k] * kGravityMs2;
+        const float ampMs2 = avgSpec[k] * kGravityMs2;
         const float velPeakMmS = (ampMs2 * 1000.0f) / (kTwoPi * freqHz);
         const float velRmsMmS = velPeakMmS / kSqrt2;
-        sumVelRmsSqMm2s2 += static_cast<double>(velRmsMmS) * static_cast<double>(velRmsMmS);
+        sumVelRmsSq += velRmsMmS * velRmsMmS;
       }
     }
 
-    const float rmsVelMmS = sqrtf(static_cast<float>(sumVelRmsSqMm2s2 / static_cast<double>(kHannEnbw)));
+    const float rmsVelMmS = sqrtf(sumVelRmsSq / kBlackmanHarrisEnbw);
     const float rmsAccG = activeRmsG;
     const float rmsAccMs2 = rmsAccG * kGravityMs2;
 
-    // 7. Find top-5 dominant local spectral peaks in [10 Hz .. displayMaxFreq]
+    // 8. Find top-5 dominant local spectral peaks in [10 Hz .. displayMaxFreq] at full 0.78125 Hz resolution
     const uint16_t displayMaxFreq = gDisplayMaxFreq;
     FreqPeak topPeaks[kTopFreqCount] = {};
     size_t peakCount = 0;
-    for (uint16_t k = 1; k < kHalfSize - 1; ++k) {
-      const float center = gAveragedSpec[k];
-      const float left = gAveragedSpec[k - 1];
-      const float right = gAveragedSpec[k + 1];
+    for (uint16_t k = 1; k < kHalfFftSize - 1; ++k) {
+      const float center = avgSpec[k];
+      const float left = avgSpec[k - 1];
+      const float right = avgSpec[k + 1];
       if (center > left && center >= right) {
         const float denom = left - 2.0f * center + right;
         float delta = 0.0f;
@@ -536,46 +651,124 @@ void fftAnalysisTask(void* /*param*/) {
                                    ? ((domAmpG * kGravityMs2 * 1000.0f) / (kTwoPi * domFreqHz))
                                    : 0.0f;
 
-    // 8. Publish snapshot using double buffering (lock held only for index swap < 1 us)
-    uint8_t curPublished = 0;
+    // 8b. Extract dominant 1x resonance point in [10 Hz .. gResMax1xFreq] at full 0.78125 Hz resolution
+    const uint16_t resMaxFreq = gResMax1xFreq;
+    uint16_t resMaxBin = static_cast<uint16_t>(static_cast<float>(resMaxFreq) / kFreqBinWidthHz);
+    if (resMaxBin >= kHalfFftSize - 1U) {
+      resMaxBin = kHalfFftSize - 2U;
+    }
+    uint16_t resBestK = 0U;
+    float resBestAmp = 0.0f;
+    for (uint16_t k = 1U; k <= resMaxBin; ++k) {
+      const float freqHz = static_cast<float>(k) * kFreqBinWidthHz;
+      if (freqHz < kPeakMinFreqHz) {
+        continue;
+      }
+      const float center = avgSpec[k];
+      if (center > avgSpec[k - 1U] && center >= avgSpec[k + 1U] && center > resBestAmp) {
+        resBestAmp = center;
+        resBestK = k;
+      }
+    }
+    if (resBestK == 0U) {
+      for (uint16_t k = 1U; k <= resMaxBin; ++k) {
+        const float freqHz = static_cast<float>(k) * kFreqBinWidthHz;
+        if (freqHz >= kPeakMinFreqHz && avgSpec[k] > resBestAmp) {
+          resBestAmp = avgSpec[k];
+          resBestK = k;
+        }
+      }
+    }
+    float resFreqHz = 0.0f;
+    float resAmpG = 0.0f;
+    float resAmpVelMmS = 0.0f;
+    if (resBestK > 0U && resBestAmp > 0.0f) {
+      const float left = avgSpec[resBestK - 1U];
+      const float center = avgSpec[resBestK];
+      const float right = avgSpec[resBestK + 1U];
+      const float denom = left - 2.0f * center + right;
+      float delta = 0.0f;
+      if (fabsf(denom) > 1e-12f) {
+        delta = 0.5f * (left - right) / denom;
+        if (delta > 0.5f) {
+          delta = 0.5f;
+        } else if (delta < -0.5f) {
+          delta = -0.5f;
+        }
+      }
+      resFreqHz = (static_cast<float>(resBestK) + delta) * kFreqBinWidthHz;
+      if (resFreqHz < kPeakMinFreqHz) {
+        resFreqHz = kPeakMinFreqHz;
+      } else if (resFreqHz > static_cast<float>(resMaxFreq)) {
+        resFreqHz = static_cast<float>(resMaxFreq);
+      }
+      resAmpG = resBestAmp;
+      resAmpVelMmS = (resAmpG * kGravityMs2 * 1000.0f) / (kTwoPi * resFreqHz);
+    }
+    const ResPoint1x curResPt{frame.frameId, resFreqHz, resAmpG, resAmpVelMmS};
+
+    // 9. Peak-preserving decimation to <= 260 points (257 bins) for the selected frequency range
+    const uint16_t binStep = (displayMaxFreq <= 200)   ? 1U
+                             : (displayMaxFreq <= 400) ? 2U
+                             : (displayMaxFreq <= 800) ? 4U
+                                                       : 8U;
+
+    gWorkSnapshot.valid = true;
+    gWorkSnapshot.clip = isClip;
+    gWorkSnapshot.peakRawLsb = windowMaxAbsRaw;
+    gWorkSnapshot.frameId = frame.frameId;
+    gWorkSnapshot.overrunCount = frame.overrunCount;
+    gWorkSnapshot.selectedAxis = selectedAxis;
+    gWorkSnapshot.activeAxis = activeAxis;
+    gWorkSnapshot.avgCount = targetAvg;
+    gWorkSnapshot.maxFreqHz = displayMaxFreq;
+    gWorkSnapshot.specCount = kWebSpecBins;
+    gWorkSnapshot.specStepHz = kFreqBinWidthHz * static_cast<float>(binStep);
+    gWorkSnapshot.rmsAccG = rmsAccG;
+    gWorkSnapshot.rmsAccMs2 = rmsAccMs2;
+    gWorkSnapshot.rmsVelMmS = rmsVelMmS;
+    gWorkSnapshot.rms3dG = rmsTotalG;
+    gWorkSnapshot.rmsX = rmsX;
+    gWorkSnapshot.rmsY = rmsY;
+    gWorkSnapshot.rmsZ = rmsZ;
+    gWorkSnapshot.domFreqHz = domFreqHz;
+    gWorkSnapshot.domAmpG = domAmpG;
+    gWorkSnapshot.domAmpVelMmS = domAmpVelMmS;
+    gWorkSnapshot.peakCount = peakCount;
+    memcpy(gWorkSnapshot.topPeaks, topPeaks, sizeof(topPeaks));
+
+    gWorkSnapshot.spectrumG[0] = 0.0f;
+    for (uint16_t i = 1; i < kWebSpecBins; ++i) {
+      const uint16_t kStart = (i == 1U) ? 1U : static_cast<uint16_t>(i * binStep - (binStep / 2U));
+      uint16_t kEnd = static_cast<uint16_t>(i * binStep + ((binStep - 1U) / 2U));
+      if (kEnd >= kHalfFftSize) {
+        kEnd = kHalfFftSize - 1U;
+      }
+      float maxBinG = 0.0f;
+      for (uint16_t k = kStart; k <= kEnd; ++k) {
+        if (avgSpec[k] > maxBinG) {
+          maxBinG = avgSpec[k];
+        }
+      }
+      gWorkSnapshot.spectrumG[i] = maxBinG;
+    }
+
+    // 10. Copy finished snapshot into web buffer and push 1x point to ring buffer under mutex (< 0.1 ms)
     if (xSemaphoreTake(gSnapshotMutex, portMAX_DELAY) == pdTRUE) {
-      curPublished = gPublishedIdx;
+      memcpy(&gWebSnapshot, &gWorkSnapshot, sizeof(WebSnapshot));
+      gResRing[gResRingHead] = curResPt;
+      gResRingHead = static_cast<uint8_t>((gResRingHead + 1U) % kResRingSize);
+      if (gResRingCount < kResRingSize) {
+        ++gResRingCount;
+      }
       xSemaphoreGive(gSnapshotMutex);
     }
 
-    const uint8_t writeIdx = 1U - curPublished;
-    WebSnapshot& dst = gSnapshots[writeIdx];
-    dst.valid = true;
-    dst.frameId = frame.frameId;
-    dst.overrunCount = frame.overrunCount;
-    dst.selectedAxis = selectedAxis;
-    dst.activeAxis = activeAxis;
-    dst.avgCount = targetAvg;
-    dst.maxFreqHz = displayMaxFreq;
-    dst.rmsAccG = rmsAccG;
-    dst.rmsAccMs2 = rmsAccMs2;
-    dst.rmsVelMmS = rmsVelMmS;
-    dst.rms3dG = rmsTotalG;
-    dst.rmsX = rmsX;
-    dst.rmsY = rmsY;
-    dst.rmsZ = rmsZ;
-    dst.domFreqHz = domFreqHz;
-    dst.domAmpG = domAmpG;
-    dst.domAmpVelMmS = domAmpVelMmS;
-    dst.peakCount = peakCount;
-    memcpy(dst.topPeaks, topPeaks, sizeof(topPeaks));
-    memcpy(dst.spectrumG, gAveragedSpec, sizeof(dst.spectrumG));
-
-    if (xSemaphoreTake(gSnapshotMutex, portMAX_DELAY) == pdTRUE) {
-      gPublishedIdx = writeIdx;
-      xSemaphoreGive(gSnapshotMutex);
-    }
-
-    // Print to Serial every ~1.28 s (every 4th frame at 320 ms/frame)
-    if (frame.frameId == 1 || (frame.frameId % 4) == 0) {
+    // Print to Serial every ~1.28 s (every 16th hop at 80 ms/hop)
+    if (frame.frameId == kHopsPerWindow || (frame.frameId % kHopsPerWindow) == 0U) {
       Serial.printf(
-          "[Frame #%lu] Axis=%c(%c) Avg=%ux Range=10-%uHz | RMS_acc=%.4f g (%.3f m/s^2) | "
-          "RMS_vel(10-1000Hz)=%.3f mm/s | Dom=%.2f Hz (%.0f RPM) | OVR=%lu\n",
+          "[Frame #%lu] Axis=%c(%c) Avg=%ux Range=0-%uHz | RMS_acc=%.4f g (%.3f m/s^2) | "
+          "RMS_vel(10-1000Hz)=%.3f mm/s | Dom=%.2f Hz (%.0f RPM) | PeakRaw=%u%s | OVR=%lu\n",
           static_cast<unsigned long>(frame.frameId),
           activeAxis,
           selectedAxis,
@@ -586,6 +779,8 @@ void fftAnalysisTask(void* /*param*/) {
           rmsVelMmS,
           domFreqHz,
           domFreqHz * 60.0f,
+          static_cast<unsigned int>(windowMaxAbsRaw),
+          isClip ? " [CLIP]" : "",
           static_cast<unsigned long>(frame.overrunCount));
     }
   }
@@ -597,7 +792,7 @@ void appendSpecValue(char* buf, size_t cap, size_t& pos, float val) {
   }
   const long scaled = lroundf(val * 10000.0f);
   int n = 0;
-  if (scaled <= 0) {
+  if (scaled <= 0L) {
     n = snprintf(buf + pos, cap - pos, "0");
   } else {
     n = snprintf(buf + pos, cap - pos, "%ld.%04ld", scaled / 10000L, scaled % 10000L);
@@ -609,16 +804,52 @@ void appendSpecValue(char* buf, size_t cap, size_t& pos, float val) {
 }
 
 void handleRoot(AsyncWebServerRequest* request) {
-  request->send(200, "text/html; charset=utf-8", kWebUiHtml);
+  AsyncWebServerResponse* response = request->beginResponse(
+      200,
+      "text/html; charset=utf-8",
+      reinterpret_cast<const uint8_t*>(kWebUiHtml),
+      sizeof(kWebUiHtml) - 1U);
+  response->addHeader("Cache-Control", "no-store");
+  request->send(response);
 }
 
 void handleApiData(AsyncWebServerRequest* request) {
+  uint32_t sinceFrame = 0U;
+  if (request->hasParam("since")) {
+    sinceFrame = static_cast<uint32_t>(strtoul(request->getParam("since")->value().c_str(), nullptr, 10));
+  }
+
   bool hasData = false;
+  uint8_t batchCount = 0U;
   if (xSemaphoreTake(gSnapshotMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
-    const WebSnapshot& src = gSnapshots[gPublishedIdx];
-    if (src.valid) {
-      memcpy(&gHttpSnapshot, &src, sizeof(WebSnapshot));
+    if (gWebSnapshot.valid) {
+      memcpy(&gHttpSnapshot, &gWebSnapshot, sizeof(WebSnapshot));
       hasData = true;
+
+      if (gResRingCount > 0U) {
+        const uint8_t newestIdx = static_cast<uint8_t>((gResRingHead + kResRingSize - 1U) % kResRingSize);
+        const uint32_t newestId = gResRing[newestIdx].frameId;
+        if (sinceFrame == 0U || sinceFrame > newestId) {
+          gHttpResBatch[0] = gResRing[newestIdx];
+          batchCount = 1U;
+        } else if (sinceFrame < newestId) {
+          const uint8_t startIdx = static_cast<uint8_t>((gResRingHead + kResRingSize - gResRingCount) % kResRingSize);
+          uint8_t matchCount = 0U;
+          for (uint8_t i = 0U; i < gResRingCount; ++i) {
+            const uint8_t idx = static_cast<uint8_t>((startIdx + i) % kResRingSize);
+            if (gResRing[idx].frameId > sinceFrame) {
+              ++matchCount;
+            }
+          }
+          const uint8_t toTake = (matchCount > kMaxBatchResPoints) ? kMaxBatchResPoints : matchCount;
+          const uint8_t skip = static_cast<uint8_t>(gResRingCount - toTake);
+          for (uint8_t i = 0U; i < toTake; ++i) {
+            const uint8_t idx = static_cast<uint8_t>((startIdx + skip + i) % kResRingSize);
+            gHttpResBatch[i] = gResRing[idx];
+          }
+          batchCount = toTake;
+        }
+      }
     }
     xSemaphoreGive(gSnapshotMutex);
   }
@@ -628,21 +859,29 @@ void handleApiData(AsyncWebServerRequest* request) {
     return;
   }
 
+  char* jsonBuf = gJsonBuffers[gJsonBufIdx];
+  gJsonBufIdx ^= 1U;
+  const size_t cap = sizeof(gJsonBuffers[0]);
   size_t pos = 0;
-  const size_t cap = sizeof(gJsonBuffer);
+
   int n = snprintf(
-      gJsonBuffer,
+      jsonBuf,
       cap,
-      "{\"frame\":%lu,\"ovr\":%lu,\"selectedAxis\":\"%c\",\"activeAxis\":\"%c\","
-      "\"avg\":%u,\"maxFreq\":%u,\"rmsAccG\":%.4f,\"rmsAccMs2\":%.4f,"
+      "{\"frame\":%lu,\"ovr\":%lu,\"clip\":%s,\"peakRaw\":%u,"
+      "\"selectedAxis\":\"%c\",\"activeAxis\":\"%c\",\"avg\":%u,\"maxFreq\":%u,"
+      "\"resMax\":%u,\"df\":%.5f,\"rmsAccG\":%.4f,\"rmsAccMs2\":%.4f,"
       "\"rmsVel\":%.4f,\"rms3dG\":%.4f,\"rmsX\":%.4f,\"rmsY\":%.4f,\"rmsZ\":%.4f,"
       "\"domFreq\":%.4f,\"domAmpG\":%.4f,\"domAmpVel\":%.4f,\"peaks\":[",
       static_cast<unsigned long>(gHttpSnapshot.frameId),
       static_cast<unsigned long>(gHttpSnapshot.overrunCount),
+      gHttpSnapshot.clip ? "true" : "false",
+      static_cast<unsigned int>(gHttpSnapshot.peakRawLsb),
       gHttpSnapshot.selectedAxis,
       gHttpSnapshot.activeAxis,
       static_cast<unsigned int>(gHttpSnapshot.avgCount),
       static_cast<unsigned int>(gHttpSnapshot.maxFreqHz),
+      static_cast<unsigned int>(gResMax1xFreq),
+      gHttpSnapshot.specStepHz,
       gHttpSnapshot.rmsAccG,
       gHttpSnapshot.rmsAccMs2,
       gHttpSnapshot.rmsVelMmS,
@@ -661,7 +900,7 @@ void handleApiData(AsyncWebServerRequest* request) {
     const float freq = gHttpSnapshot.topPeaks[i].frequencyHz;
     const float ampG = gHttpSnapshot.topPeaks[i].amplitudeG;
     const float vel = (freq >= kPeakMinFreqHz) ? ((ampG * kGravityMs2 * 1000.0f) / (kTwoPi * freq)) : 0.0f;
-    n = snprintf(gJsonBuffer + pos,
+    n = snprintf(jsonBuf + pos,
                  cap - pos,
                  "%s{\"f\":%.4f,\"g\":%.4f,\"v\":%.4f}",
                  (i > 0) ? "," : "",
@@ -674,45 +913,77 @@ void handleApiData(AsyncWebServerRequest* request) {
     }
   }
 
-  n = snprintf(gJsonBuffer + pos, cap - pos, "],\"spec\":[");
+  n = snprintf(jsonBuf + pos, cap - pos, "],\"spec\":[");
   if (n > 0) {
     const size_t adv = static_cast<size_t>(n);
     pos = (pos + adv < cap) ? (pos + adv) : (cap - 1);
   }
 
-  // Send only bins within the selected range (400 Hz -> 129 bins, 800 Hz -> 257, 1600 Hz -> 512)
-  uint16_t binCount =
-      static_cast<uint16_t>(static_cast<float>(gHttpSnapshot.maxFreqHz) / kFreqBinWidthHz) + 1U;
-  if (binCount > (kFftSize / 2U)) {
-    binCount = kFftSize / 2U;
+  uint16_t count = gHttpSnapshot.specCount;
+  if (count > kMaxWebSpecPoints) {
+    count = kMaxWebSpecPoints;
   }
 
-  for (uint16_t k = 0; k < binCount && pos < cap - 4; ++k) {
+  for (uint16_t k = 0; k < count && pos < cap - 16; ++k) {
     if (k > 0) {
-      gJsonBuffer[pos++] = ',';
+      jsonBuf[pos++] = ',';
     }
-    appendSpecValue(gJsonBuffer, cap, pos, gHttpSnapshot.spectrumG[k]);
+    appendSpecValue(jsonBuf, cap, pos, gHttpSnapshot.spectrumG[k]);
   }
 
-  n = snprintf(gJsonBuffer + pos, cap - pos, "]}");
+  n = snprintf(jsonBuf + pos, cap - pos, "],\"r1x\":[");
   if (n > 0) {
     const size_t adv = static_cast<size_t>(n);
     pos = (pos + adv < cap) ? (pos + adv) : (cap - 1);
   }
-  gJsonBuffer[pos] = '\0';
 
-  AsyncWebServerResponse* response = request->beginResponse(200, "application/json", gJsonBuffer);
+  for (uint8_t i = 0U; i < batchCount && pos < cap - 40; ++i) {
+    const ResPoint1x& pt = gHttpResBatch[i];
+    n = snprintf(jsonBuf + pos,
+                 cap - pos,
+                 "%s[%lu,%.2f,%.4f,%.2f]",
+                 (i > 0U) ? "," : "",
+                 static_cast<unsigned long>(pt.frameId),
+                 pt.freqHz,
+                 pt.ampG,
+                 pt.ampVelMmS);
+    if (n > 0) {
+      const size_t adv = static_cast<size_t>(n);
+      pos = (pos + adv < cap) ? (pos + adv) : (cap - 1);
+    }
+  }
+
+  n = snprintf(jsonBuf + pos, cap - pos, "]}");
+  if (n > 0) {
+    const size_t adv = static_cast<size_t>(n);
+    pos = (pos + adv < cap) ? (pos + adv) : (cap - 1);
+  }
+  jsonBuf[pos] = '\0';
+
+  AsyncWebServerResponse* response =
+      request->beginResponse(200, "application/json", reinterpret_cast<const uint8_t*>(jsonBuf), pos);
   response->addHeader("Cache-Control", "no-store");
   request->send(response);
 }
 
 void handleApiAxis(AsyncWebServerRequest* request) {
-  String axisArg = request->hasParam("axis") ? request->getParam("axis")->value() : String();
-  axisArg.trim();
-  axisArg.toUpperCase();
-  if (axisArg == "A" || axisArg == "X" || axisArg == "Y" || axisArg == "Z") {
-    gSelectedAxis = axisArg.charAt(0);
-    request->send(200, "application/json", String("{\"ok\":true,\"axis\":\"") + axisArg + "\"}");
+  char axis = '\0';
+  if (request->hasParam("axis")) {
+    const String& val = request->getParam("axis")->value();
+    for (size_t i = 0; i < val.length(); ++i) {
+      const char ch = static_cast<char>(toupper(static_cast<unsigned char>(val.charAt(i))));
+      if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+        axis = ch;
+        break;
+      }
+    }
+  }
+
+  if (axis == 'A' || axis == 'X' || axis == 'Y' || axis == 'Z') {
+    gSelectedAxis = axis;
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"axis\":\"%c\"}", axis);
+    request->send(200, "application/json", resp);
   } else {
     request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_axis\"}");
   }
@@ -720,9 +991,11 @@ void handleApiAxis(AsyncWebServerRequest* request) {
 
 void handleApiAvg(AsyncWebServerRequest* request) {
   const int n = request->hasParam("n") ? request->getParam("n")->value().toInt() : 0;
-  if (n == 1 || n == 4 || n == 8) {
+  if (n == 1 || n == 2 || n == 4) {
     gSpectrumAvgCount = static_cast<uint8_t>(n);
-    request->send(200, "application/json", String("{\"ok\":true,\"avg\":") + n + "}");
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"avg\":%d}", n);
+    request->send(200, "application/json", resp);
   } else {
     request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_avg\"}");
   }
@@ -730,21 +1003,38 @@ void handleApiAvg(AsyncWebServerRequest* request) {
 
 void handleApiRange(AsyncWebServerRequest* request) {
   const int maxFreq = request->hasParam("max") ? request->getParam("max")->value().toInt() : 0;
-  if (maxFreq == 400 || maxFreq == 800 || maxFreq == 1600) {
+  if (maxFreq == 200 || maxFreq == 400 || maxFreq == 800 || maxFreq == 1600) {
     gDisplayMaxFreq = static_cast<uint16_t>(maxFreq);
-    request->send(200, "application/json", String("{\"ok\":true,\"maxFreq\":") + maxFreq + "}");
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"maxFreq\":%d}", maxFreq);
+    request->send(200, "application/json", resp);
   } else {
     request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_range\"}");
+  }
+}
+
+void handleApiResMax(AsyncWebServerRequest* request) {
+  const int maxFreq = request->hasParam("max") ? request->getParam("max")->value().toInt() : 0;
+  if (maxFreq >= static_cast<int>(kResMaxFreqMin) && maxFreq <= static_cast<int>(kResMaxFreqMax)) {
+    gResMax1xFreq = static_cast<uint16_t>(maxFreq);
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"resMax\":%d}", maxFreq);
+    request->send(200, "application/json", resp);
+  } else {
+    request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_res_max\"}");
   }
 }
 
 void startWebInterface() {
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(kApIp, kApGateway, kApSubnet);
-  const bool apStarted = WiFi.softAP(kApSsid, kApPass, 1, 0, 4);
+  const bool apStarted = WiFi.softAP(kApSsid, kApPass, kApChannel);
   WiFi.setSleep(false);
+  const esp_err_t psErr = esp_wifi_set_ps(WIFI_PS_NONE);
+  const esp_err_t protoErr = esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G);
 
   gServer.on("/", HTTP_GET, handleRoot);
+  gServer.on("/index.html", HTTP_GET, handleRoot);
   gServer.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest* request) { request->send(204); });
   gServer.on("/api/data", HTTP_GET, handleApiData);
   gServer.on("/api/axis", HTTP_POST, handleApiAxis);
@@ -753,13 +1043,19 @@ void startWebInterface() {
   gServer.on("/api/avg", HTTP_GET, handleApiAvg);
   gServer.on("/api/range", HTTP_POST, handleApiRange);
   gServer.on("/api/range", HTTP_GET, handleApiRange);
+  gServer.on("/api/resmax", HTTP_POST, handleApiResMax);
+  gServer.on("/api/resmax", HTTP_GET, handleApiResMax);
   gServer.begin();
 
-  Serial.printf("Async Wi-Fi AP %s (sleep=false): SSID=%s PASS=%s URL=http://%s/\n",
-                apStarted ? "started" : "FAILED",
-                kApSsid,
-                kApPass,
-                WiFi.softAPIP().toString().c_str());
+  Serial.printf(
+      "Async Wi-Fi AP %s (ch=%u, sleep=false, psErr=%d, proto11bgErr=%d): SSID=%s PASS=%s URL=http://%s/\n",
+      apStarted ? "started" : "FAILED",
+      static_cast<unsigned int>(kApChannel),
+      static_cast<int>(psErr),
+      static_cast<int>(protoErr),
+      kApSsid,
+      kApPass,
+      WiFi.softAPIP().toString().c_str());
 }
 
 }  // namespace
@@ -788,6 +1084,20 @@ void setup() {
     delay(2000);
   }
 
+  // One-time boot allocation for large DSP work arrays (never freed -> zero runtime fragmentation)
+  gSlidingX = static_cast<int16_t*>(heap_caps_calloc(kFftSize, sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  gSlidingY = static_cast<int16_t*>(heap_caps_calloc(kFftSize, sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  gSlidingZ = static_cast<int16_t*>(heap_caps_calloc(kFftSize, sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  gFftReal = static_cast<float*>(heap_caps_calloc(kFftSize, sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  gFftImag = static_cast<float*>(heap_caps_calloc(kFftSize, sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  gSpecHistory = static_cast<uint16_t*>(heap_caps_calloc(kMaxAvgFrames * kHalfFftSize, sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (!gSlidingX || !gSlidingY || !gSlidingZ || !gFftReal || !gFftImag || !gSpecHistory) {
+    Serial.println("FATAL: Failed to allocate DSP buffers in internal DRAM!");
+    for (;;) {
+      delay(1000);
+    }
+  }
+
   gFreeBufferQueue = xQueueCreate(kBufferCount, sizeof(uint8_t));
   gReadyFrameQueue = xQueueCreate(kBufferCount, sizeof(SampleFrame));
   gSnapshotMutex = xSemaphoreCreateMutex();
@@ -796,11 +1106,15 @@ void setup() {
   }
 
   startWebInterface();
+  Serial.printf("DSP buffers allocated (73728 B), free heap: %lu B (maxAlloc: %lu B), UI PROGMEM: %u B\n",
+                static_cast<unsigned long>(ESP.getFreeHeap()),
+                static_cast<unsigned long>(ESP.getMaxAllocHeap()),
+                static_cast<unsigned int>(sizeof(kWebUiHtml) - 1U));
   drainAdxlFifo();
   (void)readAdxlRegister(kRegIntSource);
 
-  // Core 0: Wi-Fi stack + AsyncTCP; Core 1: SPI FIFO acquisition + Butterworth HPF + FFT
-  xTaskCreatePinnedToCore(fftAnalysisTask, "FftAnalysis", 6144, nullptr, 2, nullptr, 1);
+  // Core 0: Wi-Fi stack + AsyncTCP; Core 1: SPI FIFO acquisition + Butterworth HPF + 4096-pt FFT
+  xTaskCreatePinnedToCore(fftAnalysisTask, "FftAnalysis", 8192, nullptr, 2, nullptr, 1);
   xTaskCreatePinnedToCore(collectorTask, "AdxlCollector", 4096, nullptr, 4, nullptr, 1);
 }
 

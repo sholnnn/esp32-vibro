@@ -25,6 +25,7 @@ header{
   gap:12px;background:var(--card);border:1px solid var(--border);
   border-radius:12px;padding:12px 16px;
 }
+.title-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
 .title-box h1{font-size:1.15rem;font-weight:700;letter-spacing:.2px}
 .sub{font-size:.82rem;color:var(--muted);display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:2px}
 .dot{width:9px;height:9px;border-radius:50%;background:#64748b;display:inline-block}
@@ -32,6 +33,14 @@ header{
 .dot.err{background:var(--zone-d);box-shadow:0 0 8px var(--zone-d)}
 .dot.rec{background:#ef4444;box-shadow:0 0 8px #ef4444;animation:pulse 1s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.clip-badge{
+  display:none;background:#ef4444;color:#ffffff;font-size:.78rem;font-weight:800;
+  letter-spacing:.6px;padding:4px 10px;border-radius:999px;
+  box-shadow:0 0 14px rgba(239,68,68,.85);animation:clipFlash .7s infinite;
+  white-space:nowrap;
+}
+.clip-badge.active{display:inline-flex;align-items:center;gap:5px}
+@keyframes clipFlash{0%,100%{opacity:1;box-shadow:0 0 16px rgba(239,68,68,.95)}50%{opacity:.6;box-shadow:0 0 4px rgba(239,68,68,.4)}}
 .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .tabs{
   position:sticky;top:8px;z-index:20;
@@ -69,6 +78,8 @@ header{
 .btn.success:hover{background:#22c55e;color:#04130a}
 .btn.warn{background:#ca8a04;border-color:#ca8a04;color:#080804}
 .btn.warn:hover{background:#eab308;color:#080804}
+.btn.danger{background:#dc2626;border-color:#dc2626;color:#ffffff}
+.btn.danger:hover{background:#ef4444;color:#ffffff}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 .num-in{
   background:var(--bg);color:var(--text);border:1px solid var(--border);
@@ -80,6 +91,7 @@ header{
   background:var(--card);border:1px solid var(--border);border-radius:12px;
   padding:16px;display:flex;flex-direction:column;gap:8px;position:relative;overflow:hidden;
 }
+.card.clip-alert{border-color:#ef4444;box-shadow:0 0 18px rgba(239,68,68,.35)}
 .card-label{font-size:.82rem;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:6px}
 .kpi{font-size:2.1rem;font-weight:800;letter-spacing:-.5px;line-height:1.1}
 .kpi small{font-size:1rem;font-weight:600;color:var(--muted);margin-left:4px}
@@ -104,7 +116,6 @@ header{
 .chart-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:.82rem;color:var(--muted)}
 .chart-tools label{display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text)}
 .canvas-wrap{position:relative;width:100%;height:340px}
-.canvas-wrap.wf{height:260px}
 canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17;cursor:crosshair}
 .tooltip{
   position:absolute;pointer-events:none;display:none;background:rgba(15,23,42,.95);
@@ -128,15 +139,16 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 }
 .res-item b{font-size:1.05rem;color:#facc15}
 .res-item .skip{color:#38bdf8;font-weight:600}
-.wf-legend{display:flex;align-items:center;gap:8px;font-size:.78rem;color:var(--muted)}
-.wf-grad{width:110px;height:10px;border-radius:4px;background:linear-gradient(90deg,#08111e,#0284c7,#22c55e,#eab308,#ef4444,#ffffff)}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div class="title-box">
-      <h1>Виброанализатор ESP32 + ADXL345</h1>
+      <div class="title-row">
+        <h1>Виброанализатор ESP32 + ADXL345</h1>
+        <span id="clipBadge" class="clip-badge">CLIP / ПЕРЕГРУЗКА (&plusmn;4g)</span>
+      </div>
       <div class="sub">
         <span><i id="connDot" class="dot"></i> <span id="connText">Подключение...</span></span>
         <span id="frameMeta">Кадр: — | Ось: — | FIFO_OVR: —</span>
@@ -161,9 +173,9 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
   <!-- TAB 1: REAL-TIME FFT -->
   <div id="fftTab" class="tab-panel active">
     <section class="cards">
-      <div class="card">
+      <div class="card" id="accCard">
         <div class="card-label">
-          <span>СКЗ виброускорения</span>
+          <span>СКЗ виброускорения (&plusmn;4g FULL_RES)</span>
           <span id="axisBadge" style="color:var(--accent)">Ось —</span>
         </div>
         <div class="kpi"><span id="rmsAccG">0.0000</span><small>g</small></div>
@@ -189,7 +201,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       <div class="card">
         <div class="card-label">
           <span>Доминирующая частота</span>
-          <span id="rangeBadge" style="color:var(--muted)">10–1600 Гц</span>
+          <span id="rangeBadge" style="color:var(--muted)">0–1600 Гц</span>
         </div>
         <div class="kpi"><span id="domFreq">0.00</span><small>Гц</small></div>
         <div class="kpi-sub"><span id="domRpm">0</span> об/мин</div>
@@ -199,17 +211,18 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 
     <section class="chart-card">
       <div class="chart-head">
-        <div class="chart-title" id="chartTitle">Спектр БПФ (10–1600 Гц, Баттерворт ФВЧ 10 Гц + Ханна, шаг 3.125 Гц)</div>
+        <div class="chart-title" id="chartTitle">Спектр БПФ (0–1600 Гц, пики/мм/с от 10 Гц, БПФ 4096 · Блэкман-Харрис · шаг 0.78 Гц · &plusmn;4g)</div>
         <div class="chart-tools">
           <div class="seg" id="rangeSeg" aria-label="Диапазон частот">
-            <button data-range="400">10–400 Гц</button>
-            <button data-range="800">10–800 Гц</button>
-            <button data-range="1600" class="active">10–1600 Гц</button>
+            <button data-range="200">0–200 Гц</button>
+            <button data-range="400">0–400 Гц</button>
+            <button data-range="800">0–800 Гц</button>
+            <button data-range="1600" class="active">0–1600 Гц</button>
           </div>
           <div class="seg" id="avgSeg" aria-label="Усреднение спектра">
-            <button data-avg="1" class="active">Без усредн.</button>
-            <button data-avg="4">4 кадра</button>
-            <button data-avg="8">8 кадров</button>
+            <button data-avg="1" class="active">1x</button>
+            <button data-avg="2">2x</button>
+            <button data-avg="4">4x</button>
           </div>
           <div class="seg" id="unitSeg">
             <button data-unit="g" class="active">Ускорение (g)</button>
@@ -232,7 +245,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     <section class="chart-card">
       <div class="chart-head">
         <div>
-          <div class="chart-title">Управление тестом разгона / остановки (1&times; по потенциометру)</div>
+          <div class="chart-title">Поиск резонансов (Разгон / Остановка · оборотная частота 1&times;)</div>
           <div class="sub" style="margin-top:4px">
             <span><i id="recDot" class="dot"></i> <span id="recStatus">Ожидание</span></span>
             <span id="recLive1x">Текущая 1&times;: — Гц (— об/мин) | Пик: — мм/с (— g)</span>
@@ -240,10 +253,11 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
         </div>
         <div class="chart-tools">
           <button class="btn" id="backToMainBtn">&larr; Основной режим</button>
-          <button class="btn success" id="recStartBtn">Старт записи</button>
+          <button class="btn success" id="recStartBtn">Старт</button>
           <button class="btn warn" id="recPauseBtn" disabled>Пауза</button>
+          <button class="btn danger" id="recStopBtn" disabled>Стоп</button>
           <button class="btn" id="recResetBtn">Сброс</button>
-          <button class="btn primary" id="recCsvBtn">Экспорт в CSV</button>
+          <button class="btn primary" id="recCsvBtn">Экспорт CSV</button>
         </div>
       </div>
       <div class="chart-tools" style="padding-top:6px;border-top:1px solid rgba(255,255,255,.06)">
@@ -263,7 +277,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 
     <section class="chart-card">
       <div class="chart-head">
-        <div class="chart-title" id="resChartTitle">Резонансная кривая: Макс. амплитуда от оборотной частоты 1&times; (10–100 Гц)</div>
+        <div class="chart-title" id="resChartTitle">Резонансная кривая: Амплитуда от оборотной частоты 1&times; (10–100 Гц)</div>
         <div class="chart-tools">
           <span id="resStatsMeta">Частот замерено: 0 | Кадров в тесте: 0</span>
         </div>
@@ -274,35 +288,18 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       </div>
       <div class="res-grid" id="topResGrid"></div>
     </section>
-
-    <section class="chart-card">
-      <div class="chart-head">
-        <div class="chart-title" id="wfTitle">Спектрограмма-водопад (до 300 кадров · контроль 1&times;, 2&times;, 3&times;)</div>
-        <div class="wf-legend">
-          <span>Мин</span>
-          <div class="wf-grad"></div>
-          <span id="wfMaxLabel">Макс</span>
-        </div>
-      </div>
-      <div class="canvas-wrap wf">
-        <canvas id="wfCanvas"></canvas>
-        <div class="tooltip" id="wfTooltip"></div>
-      </div>
-    </section>
   </div>
 </div>
 
 <script>
 (function(){
-  const FS = 3200;
-  const DF = FS / 1024; // 3.125 Hz
   const G_MS2 = 9.80665;
   const TWO_PI = Math.PI * 2;
-  const POLL_MS = 350;
-  const WF_MAX_FRAMES = 300;
-  const RES_STEP_HZ = 1.0;
+  const POLL_MS = 250;
+  const RES_STEP_HZ = 0.5;
 
   let lastData = null;
+  let lastPolledFrameId = 0;
   let activeTab = 'fftTab';
   let chartUnit = 'g';
   let viewMaxFreq = 1600;
@@ -311,19 +308,19 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
   let peakArray = null;
   let hoverIdx = -1;
 
-  // Resonance search & Waterfall state
-  let recState = 'idle'; // 'idle' | 'recording' | 'paused'
+  // Resonance search state
+  let recState = 'idle'; // 'idle' | 'recording' | 'paused' | 'stopped'
   let max1xFreq = 100;
   let resUnit = 'mms';
   let resTotalFrames = 0;
   let lastRecordedFrameId = -1;
   let lastLive1x = null; // {f, g, v}
-  // Map of rounded 1 Hz bucket -> {fSum, maxG, maxV, count}
+  // Map of rounded 0.5 Hz bucket -> {maxG, maxV, count}
   let resBuckets = new Map();
   let resHoverFreq = -1;
+  let resPinnedFreq = -1;
+  let resDragging = false;
   let topResonances = [];
-  let waterfallRows = []; // newest at index 0, up to 300 rows of {frame, specSlice, peak1x}
-  let wfHover = null; // {row, bin}
 
   const canvas = document.getElementById('fftCanvas');
   const ctx = canvas.getContext('2d');
@@ -333,9 +330,9 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
   const resCtx = resCanvas.getContext('2d');
   const resTooltip = document.getElementById('resTooltip');
 
-  const wfCanvas = document.getElementById('wfCanvas');
-  const wfCtx = wfCanvas.getContext('2d');
-  const wfTooltip = document.getElementById('wfTooltip');
+  function getDf(){
+    return (lastData && lastData.df) ? lastData.df : (3200 / 4096);
+  }
 
   function getIsoInfo(v){
     if(v < 1.8) return {id:'A', label:'Зона A · Норма', color:'#22c55e', desc:'Хорошее состояние (ISO 10816: < 1.8 мм/с)'};
@@ -344,9 +341,9 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     return {id:'D', label:'Зона D · Опасно', color:'#ef4444', desc:'Недопустимый уровень вибрации (>= 11.2 мм/с)'};
   }
 
-  function binToUnitValue(ampG, k, unit){
+  function binToUnitValue(ampG, k, unit, df){
     if(unit === 'g') return ampG;
-    const f = k * DF;
+    const f = k * (df || getDf());
     if(f < 10.0) return 0;
     return (ampG * G_MS2 * 1000.0) / (TWO_PI * f);
   }
@@ -356,12 +353,17 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       viewMaxFreq = d.maxFreq || 1600;
     }
 
+    const isClip = Boolean(d.clip);
+    document.getElementById('clipBadge').classList.toggle('active', isClip);
+    document.getElementById('accCard').classList.toggle('clip-alert', isClip);
+
     document.getElementById('connDot').className = 'dot ok';
-    document.getElementById('connText').textContent = 'Онлайн (320 мс)';
+    document.getElementById('connText').textContent = 'Онлайн (80 мс · 12.5 Гц)';
     document.getElementById('frameMeta').textContent =
       'Кадр #' + d.frame + ' | Ось: ' + d.activeAxis +
       (d.selectedAxis === 'A' ? ' (Авто)' : ' (Ручн.)') +
-      ' | Усредн: ' + (d.avg === 1 ? 'нет' : d.avg + 'x') +
+      ' | Усредн: ' + (d.avg || 1) + 'x' +
+      (typeof d.peakRaw === 'number' ? (' | PeakRaw: ' + d.peakRaw) : '') +
       ' | FIFO_OVR: ' + d.ovr;
 
     document.getElementById('axisBadge').textContent = 'Ось ' + d.activeAxis;
@@ -388,9 +390,9 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       el.style.background = active ? iso.color : 'var(--bg)';
     });
 
-    document.getElementById('rangeBadge').textContent = '10–' + viewMaxFreq + ' Гц';
+    document.getElementById('rangeBadge').textContent = '0–' + viewMaxFreq + ' Гц';
     document.getElementById('chartTitle').textContent =
-      'Спектр БПФ (10–' + viewMaxFreq + ' Гц, Баттерворт ФВЧ 10 Гц + Ханна, шаг 3.125 Гц)';
+      'Спектр БПФ (0–' + viewMaxFreq + ' Гц, пики/мм/с от 10 Гц, БПФ 4096 · Блэкман-Харрис · шаг 0.78 Гц · \u00B14g)';
     document.getElementById('domFreq').textContent = d.domFreq.toFixed(2);
     document.getElementById('domRpm').textContent = Math.round(d.domFreq * 60);
     document.getElementById('domAmpMeta').textContent =
@@ -420,6 +422,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
   }
 
   function getXStep(maxFreq, plotWidth){
+    if(maxFreq === 200) return 25;
     const narrow = plotWidth < 430;
     if(maxFreq <= 120) return narrow ? 20 : 10;
     if(maxFreq <= 250) return narrow ? 50 : 25;
@@ -453,9 +456,10 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     ctx.fillStyle = '#0a0f17';
     ctx.fillRect(0, 0, w, h);
 
+    const df = getDf();
     const spec = lastData ? lastData.spec : null;
-    const nBins = spec ? spec.length : 512;
-    const maxVisibleBin = Math.min(nBins - 1, Math.floor(viewMaxFreq / DF));
+    const nBins = spec ? spec.length : 257;
+    const maxVisibleBin = Math.min(nBins - 1, Math.floor(viewMaxFreq / df));
 
     if(spec && peakHold){
       if(!peakArray || peakArray.length !== nBins){
@@ -470,10 +474,10 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     let maxVal = chartUnit === 'g' ? 0.02 : 1.0;
     if(spec){
       for(let k = 1; k <= maxVisibleBin; k++){
-        const val = binToUnitValue(spec[k], k, chartUnit);
+        const val = binToUnitValue(spec[k], k, chartUnit, df);
         if(val > maxVal) maxVal = val;
         if(peakHold && peakArray){
-          const pv = binToUnitValue(peakArray[k], k, chartUnit);
+          const pv = binToUnitValue(peakArray[k], k, chartUnit, df);
           if(pv > maxVal) maxVal = pv;
         }
       }
@@ -513,9 +517,9 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       ctx.lineWidth = 1.3;
       ctx.beginPath();
       for(let k = 1; k <= maxVisibleBin; k++){
-        const f = k * DF;
+        const f = k * df;
         const x = padL + (f / viewMaxFreq) * pw;
-        const y = padT + ph - Math.min(1, binToUnitValue(peakArray[k], k, chartUnit) / maxVal) * ph;
+        const y = padT + ph - Math.min(1, binToUnitValue(peakArray[k], k, chartUnit, df) / maxVal) * ph;
         if(k === 1) ctx.moveTo(x, y); else ctx.lineTo(x, y);
       }
       ctx.stroke();
@@ -524,12 +528,12 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     ctx.beginPath();
     ctx.moveTo(padL, padT + ph);
     for(let k = 1; k <= maxVisibleBin; k++){
-      const f = k * DF;
+      const f = k * df;
       const x = padL + (f / viewMaxFreq) * pw;
-      const y = padT + ph - Math.min(1, binToUnitValue(spec[k], k, chartUnit) / maxVal) * ph;
+      const y = padT + ph - Math.min(1, binToUnitValue(spec[k], k, chartUnit, df) / maxVal) * ph;
       ctx.lineTo(x, y);
     }
-    ctx.lineTo(padL + (maxVisibleBin * DF / viewMaxFreq) * pw, padT + ph);
+    ctx.lineTo(padL + (maxVisibleBin * df / viewMaxFreq) * pw, padT + ph);
     ctx.closePath();
     const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
     grad.addColorStop(0, 'rgba(56,189,248,0.38)');
@@ -541,9 +545,9 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     ctx.lineWidth = 1.8;
     ctx.beginPath();
     for(let k = 1; k <= maxVisibleBin; k++){
-      const f = k * DF;
+      const f = k * df;
       const x = padL + (f / viewMaxFreq) * pw;
-      const y = padT + ph - Math.min(1, binToUnitValue(spec[k], k, chartUnit) / maxVal) * ph;
+      const y = padT + ph - Math.min(1, binToUnitValue(spec[k], k, chartUnit, df) / maxVal) * ph;
       if(k === 1) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     }
     ctx.stroke();
@@ -562,9 +566,9 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     });
 
     if(hoverIdx >= 1 && hoverIdx <= maxVisibleBin){
-      const f = hoverIdx * DF;
+      const f = hoverIdx * df;
       const x = padL + (f / viewMaxFreq) * pw;
-      const val = binToUnitValue(spec[hoverIdx], hoverIdx, chartUnit);
+      const val = binToUnitValue(spec[hoverIdx], hoverIdx, chartUnit, df);
       const y = padT + ph - Math.min(1, val / maxVal) * ph;
       ctx.strokeStyle = 'rgba(255,255,255,0.45)';
       ctx.setLineDash([4,4]);
@@ -587,11 +591,12 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       drawChart();
       return;
     }
-    const maxVisibleBin = Math.min(lastData.spec.length - 1, Math.floor(viewMaxFreq / DF));
+    const df = getDf();
+    const maxVisibleBin = Math.min(lastData.spec.length - 1, Math.floor(viewMaxFreq / df));
     const freq = (relX / pw) * viewMaxFreq;
-    const k = Math.max(1, Math.min(maxVisibleBin, Math.round(freq / DF)));
+    const k = Math.max(1, Math.min(maxVisibleBin, Math.round(freq / df)));
     hoverIdx = k;
-    const f = k * DF;
+    const f = k * df;
     const ampG = lastData.spec[k];
     const ampMs2 = ampG * G_MS2;
     const velMmS = f >= 10.0 ? (ampMs2 * 1000.0) / (TWO_PI * f) : 0;
@@ -607,25 +612,46 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     drawChart();
   }
 
-  // ---- TAB 2: RESONANCE SEARCH (RUN-UP / COAST-DOWN) + WATERFALL ----
-  function findFundamental1x(spec, maxFreq){
-    if(!spec || spec.length < 6) return null;
-    const maxBin = Math.min(spec.length - 2, Math.floor(maxFreq / DF));
+  // ---- TAB 2: RESONANCE SEARCH (RUN-UP / COAST-DOWN) ----
+  function findFundamental1x(d, maxFreq){
+    if(!d) return null;
+
+    // 1. Prefer high-resolution (0.78 Hz interpolated on ESP32) peaks within [10 .. maxFreq]
+    if(Array.isArray(d.peaks) && d.peaks.length > 0){
+      let bestPeak = null;
+      for(const p of d.peaks){
+        if(p && p.f >= 10.0 && p.f <= maxFreq && p.g > 0){
+          if(!bestPeak || p.g > bestPeak.g){
+            bestPeak = p;
+          }
+        }
+      }
+      if(bestPeak){
+        const ampMs2 = bestPeak.g * G_MS2;
+        const velMmS = (typeof bestPeak.v === 'number' && bestPeak.v > 0)
+          ? bestPeak.v
+          : (ampMs2 * 1000.0) / (TWO_PI * bestPeak.f);
+        return {f: bestPeak.f, g: bestPeak.g, v: velMmS};
+      }
+    }
+
+    // 2. Fallback: scan spectrum bins using dynamic df + parabolic interpolation
+    const spec = d.spec;
+    if(!spec || spec.length < 4) return null;
+    const df = d.df || getDf();
+    const minBin = Math.max(1, Math.ceil(10.0 / df));
+    const maxBin = Math.min(spec.length - 2, Math.floor(maxFreq / df));
     let bestK = -1;
     let bestAmp = -1;
 
-    // 1. Prefer local peaks >= 10 Hz within [10 .. maxFreq]
-    for(let k = 3; k <= maxBin; k++){
-      const fBin = k * DF;
-      if(fBin < 10.0) continue;
+    for(let k = minBin; k <= maxBin; k++){
       if(spec[k] >= spec[k - 1] && spec[k] >= spec[k + 1] && spec[k] > bestAmp){
         bestAmp = spec[k];
         bestK = k;
       }
     }
-    // Fallback: raw maximum bin in [10 .. maxFreq]
     if(bestK < 0){
-      for(let k = 4; k <= maxBin; k++){
+      for(let k = minBin; k <= maxBin; k++){
         if(spec[k] > bestAmp){
           bestAmp = spec[k];
           bestK = k;
@@ -642,7 +668,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
         delta = Math.max(-0.5, Math.min(0.5, 0.5 * (left - right) / denom));
       }
     }
-    const freq = Math.max(10.0, Math.min(maxFreq, (bestK + delta) * DF));
+    const freq = Math.max(10.0, Math.min(maxFreq, (bestK + delta) * df));
     const ampMs2 = bestAmp * G_MS2;
     const velMmS = (ampMs2 * 1000.0) / (TWO_PI * freq);
     return {f: freq, g: bestAmp, v: velMmS};
@@ -664,15 +690,78 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       return;
     }
 
-    // Find local maxima or separated peaks (min separation 5 Hz for VFD Skip Frequency bands)
-    const sorted = pts.slice().sort((a, b) => b.val - a.val);
+    let globalMin = pts[0].val;
+    let globalMax = pts[0].val;
+    for(let i = 1; i < pts.length; i++){
+      if(pts[i].val < globalMin) globalMin = pts[i].val;
+      if(pts[i].val > globalMax) globalMax = pts[i].val;
+    }
+    const globalSpan = globalMax - globalMin;
+    const minProm = Math.max(globalSpan * 0.05, resUnit === 'g' ? 0.003 : 0.15);
+
+    // Detect true local peaks within +/-2.5 Hz and score by topographic prominence
+    const candidates = [];
+    for(let i = 1; i < pts.length - 1; i++){
+      const curVal = pts[i].val;
+      const curF = pts[i].f;
+      let isPeak = (curVal >= pts[i - 1].val) && (curVal >= pts[i + 1].val);
+      let hasLowerNeighbor = (pts[i - 1].val < curVal) || (pts[i + 1].val < curVal);
+      if(!isPeak) continue;
+
+      for(let j = 0; j < pts.length; j++){
+        if(j === i) continue;
+        if(Math.abs(pts[j].f - curF) <= 2.5){
+          if(pts[j].val > curVal){
+            isPeak = false;
+            break;
+          }
+          if(pts[j].val === curVal && j < i){
+            isPeak = false;
+            break;
+          }
+          if(pts[j].val < curVal){
+            hasLowerNeighbor = true;
+          }
+        }
+      }
+      if(!isPeak || !hasLowerNeighbor) continue;
+
+      let leftMin = curVal;
+      for(let k = i - 1; k >= 0; k--){
+        if(pts[k].val > curVal) break;
+        if(pts[k].val < leftMin) leftMin = pts[k].val;
+      }
+      let rightMin = curVal;
+      for(let k = i + 1; k < pts.length; k++){
+        if(pts[k].val > curVal) break;
+        if(pts[k].val < rightMin) rightMin = pts[k].val;
+      }
+      const col = Math.max(leftMin, rightMin);
+      const prom = curVal - col;
+      if(prom >= minProm){
+        candidates.push({...pts[i], prom});
+      }
+    }
+
+    // Sort by prominence descending (tie-break by amplitude), keeping >= 5 Hz separation
+    candidates.sort((a, b) => (b.prom - a.prom) || (b.val - a.val));
     const selected = [];
-    for(const cand of sorted){
+    for(const cand of candidates){
       if(selected.every(s => Math.abs(s.f - cand.f) >= 5.0)){
         selected.push(cand);
         if(selected.length === 3) break;
       }
     }
+
+    // Fallback for monotonic partial sweeps with no local peaks yet
+    if(selected.length === 0){
+      let best = pts[0];
+      for(let i = 1; i < pts.length; i++){
+        if(pts[i].val > best.val) best = pts[i];
+      }
+      selected.push({...best, prom: 0});
+    }
+
     topResonances = selected;
   }
 
@@ -681,45 +770,52 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     const st = document.getElementById('recStatus');
     const startBtn = document.getElementById('recStartBtn');
     const pauseBtn = document.getElementById('recPauseBtn');
+    const stopBtn = document.getElementById('recStopBtn');
 
     if(recState === 'recording'){
       dot.className = 'dot rec';
       st.textContent = 'Идёт запись';
       startBtn.disabled = true;
       pauseBtn.disabled = false;
+      stopBtn.disabled = false;
     } else if(recState === 'paused'){
       dot.className = 'dot';
       dot.style.background = '#eab308';
       st.textContent = 'Пауза';
       startBtn.disabled = false;
       pauseBtn.disabled = true;
+      stopBtn.disabled = false;
+    } else if(recState === 'stopped'){
+      dot.className = 'dot';
+      dot.style.background = '#38bdf8';
+      st.textContent = 'Стоп · режим анализа (клик по графику)';
+      startBtn.disabled = false;
+      pauseBtn.disabled = true;
+      stopBtn.disabled = true;
     } else {
       dot.className = 'dot';
       dot.style.background = '#64748b';
       st.textContent = 'Ожидание';
       startBtn.disabled = false;
       pauseBtn.disabled = true;
+      stopBtn.disabled = true;
     }
 
-    if(lastLive1x){
+    if(recState !== 'stopped' && lastLive1x){
       document.getElementById('recLive1x').textContent =
         'Текущая 1\u00D7: ' + lastLive1x.f.toFixed(1) + ' Гц (' + Math.round(lastLive1x.f * 60) + ' об/мин) | ' +
         'Пик: ' + lastLive1x.v.toFixed(2) + ' мм/с (' + lastLive1x.g.toFixed(4) + ' g)';
     }
 
     document.getElementById('resChartTitle').textContent =
-      'Резонансная кривая: Макс. амплитуда от оборотной частоты 1\u00D7 (10–' + max1xFreq + ' Гц)';
+      'Резонансная кривая: Амплитуда от оборотной частоты 1\u00D7 (10–' + max1xFreq + ' Гц · шаг 0.5 Гц)';
     document.getElementById('resStatsMeta').textContent =
       'Частот замерено: ' + resBuckets.size + ' | Кадров в тесте: ' + resTotalFrames;
-
-    const wfMaxFreq = getWaterfallMaxFreq();
-    document.getElementById('wfTitle').textContent =
-      'Спектрограмма-водопад (0–' + wfMaxFreq + ' Гц · ' + waterfallRows.length + '/' + WF_MAX_FRAMES + ' кадров · контроль 1\u00D7, 2\u00D7, 3\u00D7)';
 
     const grid = document.getElementById('topResGrid');
     grid.innerHTML = '';
     if(topResonances.length === 0){
-      grid.innerHTML = '<div class="res-item"><span>Нет данных теста</span><b>Нажмите «Старт записи»</b><span>Плавно вращайте потенциометр разгона/остановки</span></div>';
+      grid.innerHTML = '<div class="res-item"><span>Топ-3 резонансных частот</span><b>Нажмите «Старт»</b><span>Плавно вращайте потенциометр разгона/остановки</span></div>';
       return;
     }
     topResonances.forEach((r, idx) => {
@@ -737,47 +833,70 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
   }
 
   function processResonanceFrame(d){
-    if(!d || !d.spec || d.frame === lastRecordedFrameId) return;
-    lastRecordedFrameId = d.frame;
-
-    const peak1x = findFundamental1x(d.spec, max1xFreq);
-    if(peak1x){
-      lastLive1x = peak1x;
+    if(!d || !d.spec) return;
+    if(d.frame < lastRecordedFrameId){
+      lastRecordedFrameId = 0;
     }
+    if(d.frame === lastRecordedFrameId) return;
 
-    if(recState !== 'recording') {
-      if(activeTab === 'resTab') updateResonanceUI();
+    if(recState === 'stopped'){
+      lastRecordedFrameId = d.frame;
       return;
     }
 
-    resTotalFrames++;
-    if(peak1x){
-      const bucketKey = Math.round(peak1x.f / RES_STEP_HZ) * RES_STEP_HZ;
-      const existing = resBuckets.get(bucketKey);
-      if(!existing){
-        resBuckets.set(bucketKey, {maxG: peak1x.g, maxV: peak1x.v, count: 1});
-      } else {
-        if(peak1x.g > existing.maxG) existing.maxG = peak1x.g;
-        if(peak1x.v > existing.maxV) existing.maxV = peak1x.v;
-        existing.count += 1;
+    const hasBatch = Array.isArray(d.r1x) && d.r1x.length > 0;
+    if(hasBatch){
+      for(const item of d.r1x){
+        if(!Array.isArray(item) || item.length < 4) continue;
+        const fid = item[0], f = item[1], g = item[2], v = item[3];
+        if(f >= 10.0 && g > 0){
+          lastLive1x = {f, g, v};
+        }
+        if(recState === 'recording' && fid > lastRecordedFrameId){
+          resTotalFrames++;
+          if(f >= 10.0 && f <= max1xFreq && g > 0){
+            const bucketKey = Math.round(f / RES_STEP_HZ) * RES_STEP_HZ;
+            const existing = resBuckets.get(bucketKey);
+            if(!existing){
+              resBuckets.set(bucketKey, {maxG: g, maxV: v, count: 1});
+            } else {
+              if(g > existing.maxG) existing.maxG = g;
+              if(v > existing.maxV) existing.maxV = v;
+              existing.count += 1;
+            }
+          }
+        }
       }
-      computeTop3Resonances();
-    }
-
-    // Store frame in waterfall (up to 300 frames, newest first)
-    waterfallRows.unshift({
-      frame: d.frame,
-      spec: d.spec.slice(),
-      peak1x: peak1x
-    });
-    if(waterfallRows.length > WF_MAX_FRAMES){
-      waterfallRows.pop();
+      if(recState === 'recording'){
+        computeTop3Resonances();
+      }
+      lastRecordedFrameId = d.frame;
+    } else {
+      lastRecordedFrameId = d.frame;
+      const peak1x = findFundamental1x(d, max1xFreq);
+      if(peak1x){
+        lastLive1x = peak1x;
+      }
+      if(recState === 'recording'){
+        resTotalFrames++;
+        if(peak1x){
+          const bucketKey = Math.round(peak1x.f / RES_STEP_HZ) * RES_STEP_HZ;
+          const existing = resBuckets.get(bucketKey);
+          if(!existing){
+            resBuckets.set(bucketKey, {maxG: peak1x.g, maxV: peak1x.v, count: 1});
+          } else {
+            if(peak1x.g > existing.maxG) existing.maxG = peak1x.g;
+            if(peak1x.v > existing.maxV) existing.maxV = peak1x.v;
+            existing.count += 1;
+          }
+          computeTop3Resonances();
+        }
+      }
     }
 
     if(activeTab === 'resTab'){
       updateResonanceUI();
       drawResonanceChart();
-      drawWaterfall();
     }
   }
 
@@ -802,7 +921,7 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 
     let maxVal = resUnit === 'g' ? 0.02 : 2.0;
     pts.forEach(p => { if(p.val > maxVal) maxVal = p.val; });
-    if(lastLive1x && lastLive1x.f <= maxF){
+    if(recState !== 'stopped' && lastLive1x && lastLive1x.f <= maxF){
       const lv = resUnit === 'g' ? lastLive1x.g : lastLive1x.v;
       if(lv > maxVal) maxVal = lv;
     }
@@ -884,11 +1003,11 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       resCtx.beginPath(); resCtx.arc(x, y, 5, 0, TWO_PI); resCtx.fill();
       resCtx.font = 'bold 11px system-ui, sans-serif';
       resCtx.textAlign = x > padL + pw - 70 ? 'right' : 'left';
-      resCtx.fillText('R' + (idx + 1) + ': ' + r.f.toFixed(0) + ' Гц', x + (x > padL + pw - 70 ? -7 : 7), Math.max(padT + 12, y - 7));
+      resCtx.fillText('R' + (idx + 1) + ': ' + r.f.toFixed(1) + ' Гц', x + (x > padL + pw - 70 ? -7 : 7), Math.max(padT + 12, y - 7));
     });
 
-    // Live 1x cursor marker
-    if(lastLive1x && lastLive1x.f >= minF && lastLive1x.f <= maxF){
+    // Live 1x cursor marker (hidden in 'stopped' analysis mode)
+    if(recState !== 'stopped' && lastLive1x && lastLive1x.f >= minF && lastLive1x.f <= maxF){
       const lx = padL + ((lastLive1x.f - minF) / spanF) * pw;
       const lv = resUnit === 'g' ? lastLive1x.g : lastLive1x.v;
       const ly = padT + ph - Math.min(1, lv / maxVal) * ph;
@@ -900,13 +1019,75 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       resCtx.beginPath(); resCtx.arc(lx, ly, 4, 0, TWO_PI); resCtx.fill();
     }
 
-    if(resHoverFreq >= minF && resHoverFreq <= maxF){
+    if(recState !== 'stopped' && resHoverFreq >= minF && resHoverFreq <= maxF){
       const hx = padL + ((resHoverFreq - minF) / spanF) * pw;
       resCtx.strokeStyle = 'rgba(255,255,255,0.4)';
       resCtx.setLineDash([4,4]);
       resCtx.beginPath(); resCtx.moveTo(hx, padT); resCtx.lineTo(hx, padT + ph); resCtx.stroke();
       resCtx.setLineDash([]);
     }
+
+    // Single user-placed vertical dashed analysis line in 'stopped' mode
+    if(recState === 'stopped' && resPinnedFreq >= minF && resPinnedFreq <= maxF){
+      const px = padL + ((resPinnedFreq - minF) / spanF) * pw;
+      resCtx.strokeStyle = '#f8fafc';
+      resCtx.lineWidth = 1.4;
+      resCtx.setLineDash([5,4]);
+      resCtx.beginPath(); resCtx.moveTo(px, padT); resCtx.lineTo(px, padT + ph); resCtx.stroke();
+      resCtx.setLineDash([]);
+      const b = resBuckets.get(resPinnedFreq);
+      if(b){
+        const pv = resUnit === 'g' ? b.maxG : b.maxV;
+        const py = padT + ph - Math.min(1, pv / maxVal) * ph;
+        resCtx.fillStyle = '#38bdf8';
+        resCtx.strokeStyle = '#ffffff';
+        resCtx.lineWidth = 1.5;
+        resCtx.beginPath(); resCtx.arc(px, py, 4.5, 0, TWO_PI); resCtx.fill(); resCtx.stroke();
+      }
+    }
+  }
+
+  function renderResTooltipForFreq(f, rect){
+    const padL = 54, padR = 24;
+    const pw = rect.width - padL - padR;
+    const minF = 10, maxF = max1xFreq;
+    const spanF = Math.max(10, maxF - minF);
+    const b = resBuckets.get(f);
+    if(b){
+      resTooltip.innerHTML =
+        '<b>' + f.toFixed(1) + ' Гц</b> (' + Math.round(f * 60) + ' об/мин)<br>' +
+        'Макс: ' + b.maxV.toFixed(2) + ' мм/с · ' + b.maxG.toFixed(4) + ' g<br>' +
+        'Замеров в точке: ' + b.count;
+    } else {
+      resTooltip.innerHTML = '<b>' + f.toFixed(1) + ' Гц</b> (' + Math.round(f * 60) + ' об/мин)<br>Нет замеров';
+    }
+    resTooltip.style.display = 'block';
+    const px = padL + ((f - minF) / spanF) * pw;
+    resTooltip.style.left = Math.min(rect.width - 175, Math.max(8, px + 12)) + 'px';
+    resTooltip.style.top = '14px';
+  }
+
+  function setPinnedAnalysisLine(clientX){
+    const rect = resCanvas.getBoundingClientRect();
+    const padL = 54, padR = 24;
+    const pw = rect.width - padL - padR;
+    const relX = clientX - rect.left - padL;
+    if(relX < 0 || relX > pw) return;
+    const minF = 10, maxF = max1xFreq;
+    const f = Math.max(minF, Math.min(maxF, Math.round((minF + (relX / pw) * (maxF - minF)) / RES_STEP_HZ) * RES_STEP_HZ));
+    resPinnedFreq = f;
+    renderResTooltipForFreq(f, rect);
+    drawResonanceChart();
+  }
+
+  function refreshPinnedTooltip(){
+    if(recState !== 'stopped') return;
+    if(resPinnedFreq < 10 || resPinnedFreq > max1xFreq){
+      resTooltip.style.display = 'none';
+      return;
+    }
+    const rect = resCanvas.getBoundingClientRect();
+    renderResTooltipForFreq(resPinnedFreq, rect);
   }
 
   function updateResHover(clientX){
@@ -921,176 +1102,21 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       return;
     }
     const minF = 10, maxF = max1xFreq;
-    const f = Math.round(minF + (relX / pw) * (maxF - minF));
+    const f = Math.max(minF, Math.min(maxF, Math.round((minF + (relX / pw) * (maxF - minF)) / RES_STEP_HZ) * RES_STEP_HZ));
     resHoverFreq = f;
     const b = resBuckets.get(f);
     if(b){
       resTooltip.innerHTML =
-        '<b>' + f + ' Гц</b> (' + (f * 60) + ' об/мин)<br>' +
+        '<b>' + f.toFixed(1) + ' Гц</b> (' + Math.round(f * 60) + ' об/мин)<br>' +
         'Макс: ' + b.maxV.toFixed(2) + ' мм/с · ' + b.maxG.toFixed(4) + ' g<br>' +
         'Замеров в точке: ' + b.count;
     } else {
-      resTooltip.innerHTML = '<b>' + f + ' Гц</b> (' + (f * 60) + ' об/мин)<br>Нет замеров';
+      resTooltip.innerHTML = '<b>' + f.toFixed(1) + ' Гц</b> (' + Math.round(f * 60) + ' об/мин)<br>Нет замеров';
     }
     resTooltip.style.display = 'block';
     resTooltip.style.left = Math.min(rect.width - 175, Math.max(8, clientX - rect.left + 12)) + 'px';
     resTooltip.style.top = '14px';
     drawResonanceChart();
-  }
-
-  function getWaterfallMaxFreq(){
-    // Show up to 3.5x of max1xFreq (so 1x, 2x, 3x harmonics are clearly visible) within 400..1600 Hz
-    const target = Math.ceil((max1xFreq * 3.5) / 100) * 100;
-    const serverCap = lastData && lastData.spec ? Math.floor((lastData.spec.length - 1) * DF) : 1600;
-    return Math.min(serverCap, Math.max(400, target));
-  }
-
-  function heatColor(t){
-    const c = Math.max(0, Math.min(1, t));
-    let r = 0, g = 0, b = 0;
-    if(c < 0.25){
-      const k = c / 0.25;
-      r = Math.round(8 * (1 - k));
-      g = Math.round(17 + k * 115);
-      b = Math.round(30 + k * 169);
-    } else if(c < 0.5){
-      const k = (c - 0.25) / 0.25;
-      r = Math.round(k * 34);
-      g = Math.round(132 + k * 65);
-      b = Math.round(199 - k * 105);
-    } else if(c < 0.75){
-      const k = (c - 0.5) / 0.25;
-      r = Math.round(34 + k * 205);
-      g = Math.round(197 - k * 40);
-      b = Math.round(94 - k * 80);
-    } else {
-      const k = (c - 0.75) / 0.25;
-      r = Math.round(239 + k * 16);
-      g = Math.round(157 + k * 98);
-      b = Math.round(14 + k * 241);
-    }
-    return 'rgb(' + r + ',' + g + ',' + b + ')';
-  }
-
-  function drawWaterfall(){
-    if(activeTab !== 'resTab') return;
-    const {w, h} = setupHiDpiCanvas(wfCanvas, wfCtx);
-
-    const padL = 54, padR = 24, padT = 12, padB = 30;
-    const pw = w - padL - padR;
-    const ph = h - padT - padB;
-
-    wfCtx.fillStyle = '#0a0f17';
-    wfCtx.fillRect(0, 0, w, h);
-
-    const wfMaxF = getWaterfallMaxFreq();
-    const maxBin = Math.max(10, Math.floor(wfMaxF / DF));
-
-    // Determine dynamic peak scale for heatmap
-    let maxVal = resUnit === 'g' ? 0.02 : 2.0;
-    for(let r = 0; r < waterfallRows.length; r++){
-      const sp = waterfallRows[r].spec;
-      const lim = Math.min(sp.length - 1, maxBin);
-      for(let k = 3; k <= lim; k++){
-        const v = binToUnitValue(sp[k], k, resUnit);
-        if(v > maxVal) maxVal = v;
-      }
-    }
-    document.getElementById('wfMaxLabel').textContent =
-      resUnit === 'g' ? (maxVal.toFixed(3) + ' g') : (maxVal.toFixed(1) + ' мм/с');
-
-    // Draw rows (row 0 = newest at top)
-    if(waterfallRows.length > 0){
-      const rowH = Math.max(1, ph / WF_MAX_FRAMES);
-      for(let r = 0; r < waterfallRows.length; r++){
-        const sp = waterfallRows[r].spec;
-        const lim = Math.min(sp.length - 1, maxBin);
-        const y = padT + (r / WF_MAX_FRAMES) * ph;
-        for(let k = 1; k <= lim; k++){
-          const f0 = (k - 0.5) * DF;
-          const f1 = (k + 0.5) * DF;
-          const x0 = padL + Math.max(0, (f0 / wfMaxF)) * pw;
-          const x1 = padL + Math.min(1, (f1 / wfMaxF)) * pw;
-          const val = binToUnitValue(sp[k], k, resUnit);
-          wfCtx.fillStyle = heatColor(Math.sqrt(Math.min(1, val / maxVal)));
-          wfCtx.fillRect(x0, y, Math.max(1, x1 - x0 + 0.5), Math.ceil(rowH + 0.5));
-        }
-      }
-    }
-
-    // Harmonic guides 1x, 2x, 3x for current live 1x frequency
-    if(lastLive1x && lastLive1x.f >= 10){
-      [1, 2, 3].forEach(mult => {
-        const hf = lastLive1x.f * mult;
-        if(hf <= wfMaxF){
-          const hx = padL + (hf / wfMaxF) * pw;
-          wfCtx.strokeStyle = mult === 1 ? 'rgba(250,204,21,0.55)' : 'rgba(255,255,255,0.28)';
-          wfCtx.setLineDash([3,3]);
-          wfCtx.beginPath(); wfCtx.moveTo(hx, padT); wfCtx.lineTo(hx, padT + ph); wfCtx.stroke();
-          wfCtx.setLineDash([]);
-          wfCtx.fillStyle = mult === 1 ? '#facc15' : '#cbd5e1';
-          wfCtx.font = 'bold 10px system-ui, sans-serif';
-          wfCtx.textAlign = 'left';
-          wfCtx.fillText(mult + '\u00D7', hx + 3, padT + 11);
-        }
-      });
-    }
-
-    // Axes
-    wfCtx.strokeStyle = '#1e293b';
-    wfCtx.lineWidth = 1;
-    wfCtx.strokeRect(padL, padT, pw, ph);
-    wfCtx.font = '11px system-ui, sans-serif';
-    wfCtx.fillStyle = '#8ea0b8';
-
-    const xStep = getXStep(wfMaxF, pw);
-    for(let f = 0; f <= wfMaxF; f += xStep){
-      const x = padL + (f / wfMaxF) * pw;
-      wfCtx.beginPath(); wfCtx.moveTo(x, padT + ph); wfCtx.lineTo(x, padT + ph + 4); wfCtx.stroke();
-      if(f === wfMaxF){
-        wfCtx.textAlign = 'right';
-        wfCtx.fillText(f + ' Гц', padL + pw, padT + ph + 18);
-      } else {
-        wfCtx.textAlign = f === 0 ? 'left' : 'center';
-        wfCtx.fillText(String(f), x, padT + ph + 18);
-      }
-    }
-
-    wfCtx.textAlign = 'right';
-    wfCtx.fillText('Новые', padL - 6, padT + 12);
-    wfCtx.fillText('-' + WF_MAX_FRAMES, padL - 6, padT + ph - 2);
-  }
-
-  function updateWfHover(clientX, clientY){
-    if(waterfallRows.length === 0) return;
-    const rect = wfCanvas.getBoundingClientRect();
-    const padL = 54, padR = 24, padT = 12, padB = 30;
-    const pw = rect.width - padL - padR;
-    const ph = rect.height - padT - padB;
-    const relX = clientX - rect.left - padL;
-    const relY = clientY - rect.top - padT;
-    if(relX < 0 || relX > pw || relY < 0 || relY > ph){
-      wfTooltip.style.display = 'none';
-      return;
-    }
-    const wfMaxF = getWaterfallMaxFreq();
-    const freq = (relX / pw) * wfMaxF;
-    const k = Math.max(1, Math.round(freq / DF));
-    const rIdx = Math.floor((relY / ph) * WF_MAX_FRAMES);
-    if(rIdx < 0 || rIdx >= waterfallRows.length){
-      wfTooltip.style.display = 'none';
-      return;
-    }
-    const row = waterfallRows[rIdx];
-    const ampG = k < row.spec.length ? row.spec[k] : 0;
-    const f = k * DF;
-    const vel = f >= 10.0 ? (ampG * G_MS2 * 1000.0) / (TWO_PI * f) : 0;
-    wfTooltip.innerHTML =
-      '<b>' + f.toFixed(1) + ' Гц</b> (' + Math.round(f * 60) + ' об/мин)<br>' +
-      'Кадр #' + row.frame + ' · ' + vel.toFixed(2) + ' мм/с (' + ampG.toFixed(4) + ' g)';
-    wfTooltip.style.display = 'block';
-    wfTooltip.style.left = Math.min(rect.width - 175, Math.max(8, clientX - rect.left + 12)) + 'px';
-    wfTooltip.style.top = '10px';
   }
 
   // ---- EVENT HANDLERS ----
@@ -1103,7 +1129,6 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     } else {
       updateResonanceUI();
       drawResonanceChart();
-      drawWaterfall();
     }
   }
 
@@ -1123,16 +1148,39 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     hoverIdx = -1; tooltip.style.display = 'none'; drawChart();
   });
 
-  resCanvas.addEventListener('mousemove', e => updateResHover(e.clientX));
+  resCanvas.addEventListener('mousedown', e => {
+    if(recState === 'stopped'){
+      resDragging = true;
+      setPinnedAnalysisLine(e.clientX);
+    }
+  });
+  window.addEventListener('mouseup', () => { resDragging = false; });
+  resCanvas.addEventListener('mousemove', e => {
+    if(recState === 'stopped'){
+      if(resDragging && (e.buttons & 1)){
+        setPinnedAnalysisLine(e.clientX);
+      }
+      return;
+    }
+    updateResHover(e.clientX);
+  });
+  resCanvas.addEventListener('touchstart', e => {
+    if(recState === 'stopped' && e.touches.length){
+      setPinnedAnalysisLine(e.touches[0].clientX);
+    }
+  }, {passive:true});
   resCanvas.addEventListener('touchmove', e => {
-    if(e.touches.length) updateResHover(e.touches[0].clientX);
+    if(!e.touches.length) return;
+    if(recState === 'stopped'){
+      setPinnedAnalysisLine(e.touches[0].clientX);
+    } else {
+      updateResHover(e.touches[0].clientX);
+    }
   }, {passive:true});
   resCanvas.addEventListener('mouseleave', () => {
+    if(recState === 'stopped') return;
     resHoverFreq = -1; resTooltip.style.display = 'none'; drawResonanceChart();
   });
-
-  wfCanvas.addEventListener('mousemove', e => updateWfHover(e.clientX, e.clientY));
-  wfCanvas.addEventListener('mouseleave', () => { wfTooltip.style.display = 'none'; });
 
   async function postWithTimeout(url){
     const controller = new AbortController();
@@ -1194,7 +1242,12 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
   // Resonance test controls
   document.getElementById('recStartBtn').addEventListener('click', () => {
     recState = 'recording';
+    resPinnedFreq = -1;
+    resHoverFreq = -1;
+    resTooltip.style.display = 'none';
+    postWithTimeout('/api/resmax?max=' + max1xFreq);
     updateResonanceUI();
+    drawResonanceChart();
   });
 
   document.getElementById('recPauseBtn').addEventListener('click', () => {
@@ -1202,15 +1255,24 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     updateResonanceUI();
   });
 
+  document.getElementById('recStopBtn').addEventListener('click', () => {
+    recState = 'stopped';
+    resHoverFreq = -1;
+    resTooltip.style.display = 'none';
+    updateResonanceUI();
+    drawResonanceChart();
+  });
+
   document.getElementById('recResetBtn').addEventListener('click', () => {
     recState = 'idle';
     resTotalFrames = 0;
     resBuckets.clear();
     topResonances = [];
-    waterfallRows = [];
+    resPinnedFreq = -1;
+    resHoverFreq = -1;
+    resTooltip.style.display = 'none';
     updateResonanceUI();
     drawResonanceChart();
-    drawWaterfall();
   });
 
   function setMax1x(val){
@@ -1219,10 +1281,13 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     document.querySelectorAll('#max1xSeg button').forEach(b => {
       b.classList.toggle('active', Number(b.dataset.fmax) === max1xFreq);
     });
+    postWithTimeout('/api/resmax?max=' + max1xFreq);
     computeTop3Resonances();
     updateResonanceUI();
     drawResonanceChart();
-    drawWaterfall();
+    if(recState === 'stopped' && resPinnedFreq >= 10){
+      refreshPinnedTooltip();
+    }
   }
 
   document.querySelectorAll('#max1xSeg button').forEach(btn => {
@@ -1237,7 +1302,9 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       computeTop3Resonances();
       updateResonanceUI();
       drawResonanceChart();
-      drawWaterfall();
+      if(recState === 'stopped' && resPinnedFreq >= 10){
+        refreshPinnedTooltip();
+      }
     });
   });
 
@@ -1250,6 +1317,8 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     const lines = [
       '# TestMode,RunUp_CoastDown_Resonance',
       '# Max1xFreq_Hz,' + max1xFreq,
+      '# Step_Hz,0.5',
+      '# Hop_ms,80',
       '# TotalFrames,' + resTotalFrames
     ];
     topResonances.forEach((r, idx) => {
@@ -1273,20 +1342,26 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
 
   document.getElementById('csvBtn').addEventListener('click', () => {
     if(!lastData || !lastData.spec) return;
+    const df = getDf();
     const lines = [
       '# Frame,' + lastData.frame,
       '# ActiveAxis,' + lastData.activeAxis,
       '# SampleRate_Hz,3200',
-      '# FFTSize,1024',
+      '# FFTSize,4096',
+      '# Window,Blackman-Harris',
+      '# Range_g,+-4g_FULL_RES',
+      '# FreqStep_Hz,' + df.toFixed(5),
       '# HPF_Butterworth_2nd_Hz,10',
       '# SpectrumAvg,' + (lastData.avg || 1),
-      '# DisplayRange_Hz,10-' + viewMaxFreq,
+      '# DisplayRange_Hz,0-' + viewMaxFreq,
+      '# Clip,' + (lastData.clip ? 'true' : 'false'),
+      '# PeakRaw_LSB,' + (typeof lastData.peakRaw === 'number' ? lastData.peakRaw : 0),
       '# RMS_acc_g,' + lastData.rmsAccG.toFixed(5),
       '# RMS_vel_10_1000Hz_mms,' + lastData.rmsVel.toFixed(4),
       'Freq_Hz,Amp_g,Amp_ms2,Vel_peak_mms'
     ];
     for(let k = 0; k < lastData.spec.length; k++){
-      const f = k * DF;
+      const f = k * df;
       const g = lastData.spec[k];
       const ms2 = g * G_MS2;
       const v = f >= 10.0 ? (ms2 * 1000.0) / (TWO_PI * f) : 0.0;
@@ -1308,7 +1383,6 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
       drawChart();
     } else {
       drawResonanceChart();
-      drawWaterfall();
     }
   });
 
@@ -1316,10 +1390,12 @@ canvas{width:100%;height:100%;display:block;border-radius:8px;background:#0a0f17
     const controller = new AbortController();
     const timerId = setTimeout(() => controller.abort(), 1000);
     try {
-      const res = await fetch('/api/data', {cache:'no-store', signal: controller.signal});
+      const url = '/api/data' + (lastPolledFrameId > 0 ? ('?since=' + lastPolledFrameId) : '');
+      const res = await fetch(url, {cache:'no-store', signal: controller.signal});
       if(!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
       lastData = data;
+      lastPolledFrameId = data.frame || 0;
       updateCards(data);
       drawChart();
       processResonanceFrame(data);
